@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from typing import Any, Iterator
 import urllib
@@ -12419,9 +12420,10 @@ def download_ee_image_tiles_parallel(
     scale_offset: bool = False,
     unmask_value: float | None = None,
     column: str | None = None,
-    job_args: dict[str, Any] = {"n_jobs": -1},
+    job_args: dict[str, Any] | None = None,
     ee_init: bool = True,
     project_id: str | None = None,
+    max_workers: int | None = None,
     **kwargs,
 ):
     """Download an Earth Engine Image as small tiles based on ee.FeatureCollection.
@@ -12430,70 +12432,168 @@ def download_ee_image_tiles_parallel(
     tiles, then re-assembled into a single GeoTIFF. See
     https://github.com/dugalh/geedim/blob/main/geedim/download.py#L574
 
+    Note:
+        This function uses ``concurrent.futures.ThreadPoolExecutor`` and shares the
+        current Earth Engine session across worker threads. Call
+        ``ee.Initialize(project=..., opt_url=ee.data.HIGH_VOLUME_API_BASE_URL)`` at
+        the beginning of your script to configure your project and use the Earth
+        Engine High-Volume endpoint.
+
     Args:
         image: The image to be downloaded.
         features: The features to loop through to download image.
         out_dir: The output directory. Defaults to None.
-        prefix : The prefix for the output file. Defaults to None.
-        crs : Reproject image(s) to this EPSG or WKT CRS. Where image bands have different CRSs, all are
-            re-projected to this CRS. Defaults to the CRS of the minimum scale band.
-        crs_transform: tuple of float, list of float, rio.Affine, optional
-            List of 6 numbers specifying an affine transform in the specified CRS. In row-major order:
-            [xScale, xShearing, xTranslation, yShearing, yScale, yTranslation]. All bands are re-projected to
-            this transform.
-        scale: Resample image(s) to this pixel scale (size) (m). Where image bands have different scales,
-            all are resampled to this scale. Defaults to the minimum scale of image bands.
-        resampling: Resampling method, can be 'near', 'bilinear', 'bicubic', or 'average'. Defaults to None.
-        dtype: Convert to this data type (`uint8`, `int8`, `uint16`, `int16`, `uint32`, `int32`, `float32`
-            or `float64`). Defaults to auto select a minimum size type that can represent the range of pixel values.
+        prefix: The prefix for the output file. Defaults to None.
+        crs: Reproject image(s) to this EPSG or WKT CRS. Where image bands have
+            different CRSs, all are re-projected to this CRS. Defaults to the CRS of
+            the minimum scale band.
+        crs_transform: List of 6 numbers or affine transform specifying an affine
+            transform in the specified CRS. In row-major order:
+            [xScale, xShearing, xTranslation, yShearing, yScale, yTranslation].
+        scale: Resample image(s) to this pixel scale (size) (m). Where image bands
+            have different scales, all are resampled to this scale. Defaults to the
+            minimum scale of image bands.
+        resampling: Resampling method, can be 'near', 'bilinear', 'bicubic', or
+            'average'. Defaults to 'near'.
+        dtype: Convert to this data type (`uint8`, `int8`, `uint16`, `int16`,
+            `uint32`, `int32`, `float32`, or `float64`). Defaults to auto select a
+            minimum size type that can represent the range of pixel values.
         overwrite: Overwrite the destination file if it exists. Defaults to True.
-        num_threads: Number of tiles to download concurrently. Defaults to a sensible auto value.
-        max_tile_size: Maximum tile size (MB). If None, defaults to the Earth Engine download size limit (32 MB).
-        max_tile_dim: Maximum tile width/height (pixels). If None, defaults to Earth Engine download limit (10000).
+        num_threads: Number of tiles to download concurrently per image inside
+            ``geedim``. When None and multiple features are downloaded concurrently,
+            defaults to 1 to avoid nested thread-pool rate-limit spikes.
+        max_tile_size: Maximum tile size (MB). If None, defaults to the Earth Engine
+            download size limit (32 MB).
+        max_tile_dim: Maximum tile width/height (pixels). If None, defaults to Earth
+            Engine download limit (10000).
         shape: (height, width) dimensions to export (pixels).
         scale_offset: Whether to apply any EE band scales and offsets to the image.
-        unmask_value: The value to use for pixels that are masked in the input image. If the exported image contains zero values,
-            you should set the unmask value to a  non-zero value so that the zero values are not treated as missing data. Defaults to None.
-        column: The column name in the feature collection to use as the filename. Defaults to None.
-        job_args: The arguments to pass to joblib.Parallel. Defaults to {"n_jobs": -1}.
-        ee_init: Whether to initialize Earth Engine. Defaults to True.
-        project_id: The Earth Engine project ID. Defaults to None.
+        unmask_value: The value to use for pixels that are masked in the input image.
+            If the exported image contains zero values, set this to a non-zero value
+            so zero values are not treated as missing data. Defaults to None.
+        column: The column name in the feature collection to use as the filename.
+            Defaults to None.
+        job_args: Deprecated legacy joblib options. Pass ``max_workers`` instead. If a
+            positive integer ``n_jobs`` is provided and ``max_workers`` is None, it is
+            mapped to ``max_workers``. Defaults to None.
+        ee_init: Legacy option to initialize Earth Engine on the main thread if no
+            session is active yet. Defaults to True.
+        project_id: Legacy Earth Engine project ID used only when initializing a new
+            session. Has no effect if Earth Engine is already initialized. Defaults to
+            None.
+        max_workers: Maximum number of worker threads in ``ThreadPoolExecutor``.
+            Defaults to None (uses ``min(4, count)``).
+        **kwargs: Additional keyword arguments passed to ``download_ee_image``.
 
     """
-    import joblib
-
     start = time.time()
+
+    if job_args is not None:
+        if not isinstance(job_args, dict):
+            raise TypeError("job_args must be a dict.")
+        warnings.warn(
+            "job_args is deprecated and will be removed in a future release; "
+            "use max_workers instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        if max_workers is None:
+            n_jobs = job_args.get("n_jobs")
+            if isinstance(n_jobs, int) and not isinstance(n_jobs, bool) and n_jobs > 0:
+                max_workers = n_jobs
+
+    if max_workers is not None:
+        if (
+            isinstance(max_workers, bool)
+            or not isinstance(max_workers, int)
+            or max_workers <= 0
+        ):
+            raise ValueError("max_workers must be a positive integer.")
 
     if not isinstance(features, ee.FeatureCollection):
         raise ValueError("features must be an ee.FeatureCollection.")
 
-    if out_dir is None:
-        out_dir = os.getcwd()
-
-    if not os.path.exists(out_dir):
-        os.makedirs(out_dir)
-
-    if prefix is None:
-        prefix = ""
-
-    count = features.size().getInfo()
-    if column is not None:
-        names = features.aggregate_array(column).getInfo()
-    else:
-        count_len = len(str(count))
-        names = [str(i + 1).zfill(count_len) for i in range(count)]  # pyrefly: ignore[bad-argument-type]
-    collection = features.toList(count)  # pyrefly: ignore[bad-argument-type]
-
-    def download_data(index: int) -> None:
+    # Initialize once on the main thread before EE calls or worker threads start.
+    # pylint: disable-next=protected-access
+    state = ee.data._get_state()
+    is_initialized = state.initialized is True or state.credentials is not None
+    if not is_initialized:
         if ee_init:
             coreutils.ee_initialize(
                 opt_url=ee.data.HIGH_VOLUME_API_BASE_URL,
                 project=project_id,
             )
+    else:
+        if state.cloud_api_base_url != ee.data.HIGH_VOLUME_API_BASE_URL:
+            warnings.warn(
+                "Earth Engine is already initialized without the high-volume "
+                "endpoint. ThreadPoolExecutor workers share the existing session, "
+                "which may hit lower rate limits. Call "
+                "ee.Initialize(opt_url=ee.data.HIGH_VOLUME_API_BASE_URL) before "
+                "calling download_ee_image_tiles_parallel().",
+                UserWarning,
+                stacklevel=2,
+            )
+        if project_id is not None and state.cloud_api_user_project != project_id:
+            warnings.warn(
+                f"Earth Engine is already initialized with project "
+                f"'{state.cloud_api_user_project}'. ThreadPoolExecutor workers share "
+                f"the existing session, so project_id='{project_id}' will not "
+                "override it. Call ee.Initialize(project=..., "
+                "opt_url=ee.data.HIGH_VOLUME_API_BASE_URL) before calling "
+                "download_ee_image_tiles_parallel().",
+                UserWarning,
+                stacklevel=2,
+            )
+
+    if out_dir is None:
+        out_dir = os.getcwd()
+
+    os.makedirs(out_dir, exist_ok=True)
+
+    if prefix is None:
+        prefix = ""
+
+    raw_count = features.size().getInfo()
+    if not raw_count:
+        end = time.time()
+        print(f"Finished in {end - start} seconds.")
+        return
+    count = int(raw_count)
+
+    if column is not None:
+        names = features.aggregate_array(column).getInfo()
+        if not isinstance(names, list) or len(names) != count:
+            raise ValueError(
+                f"Could not retrieve column '{column}' values for all {count} features."
+            )
+    else:
+        count_len = len(str(count))
+        names = [str(i + 1).zfill(count_len) for i in range(count)]
+
+    filenames = []
+    seen_filenames: set[str] = set()
+    for index in range(count):
+        tile_name = str(names[index]).replace("/", "_")
+        filename = os.path.join(out_dir, f"{prefix}{tile_name}.tif")
+        if filename in seen_filenames:
+            raise ValueError(
+                f"Duplicate output filename '{filename}' for tile {index + 1}/{count}."
+            )
+        seen_filenames.add(filename)
+        filenames.append(filename)
+
+    collection = features.toList(count)
+    resolved_max_workers = (
+        min(max_workers, count) if max_workers is not None else min(4, count)
+    )
+    effective_num_threads = (
+        1 if num_threads is None and resolved_max_workers > 1 else num_threads
+    )
+
+    def download_data(index: int) -> None:
         region = ee.Feature(collection.get(index)).geometry()
-        filename = os.path.join(
-            out_dir, "{}{}.tif".format(prefix, names[index].replace("/", "_"))  # pyrefly: ignore[unsupported-operation]
-        )
+        filename = filenames[index]
         print(f"Downloading {index + 1}/{count}: {filename}")
 
         download_ee_image(
@@ -12506,7 +12606,7 @@ def download_ee_image_tiles_parallel(
             resampling,
             dtype,
             overwrite,
-            num_threads,
+            effective_num_threads,
             max_tile_size,
             max_tile_dim,
             shape,
@@ -12515,8 +12615,72 @@ def download_ee_image_tiles_parallel(
             **kwargs,
         )
 
-    with joblib.Parallel(**job_args) as parallel:
-        parallel(joblib.delayed(download_data)(index) for index in range(count))  # pyrefly: ignore[bad-argument-type]
+    # Pre-warm and serialize Credentials.refresh() across worker threads.
+    # pylint: disable-next=protected-access
+    state = ee.data._get_state()
+    cred_lock = threading.Lock()
+    patched_creds: list[tuple[Any, Any, bool]] = []
+    try:
+        for candidate in (
+            state.credentials,
+            getattr(
+                getattr(state.cloud_api_resource, "_http", None),
+                "credentials",
+                None,
+            ),
+            getattr(
+                getattr(state.cloud_api_resource_raw, "_http", None),
+                "credentials",
+                None,
+            ),
+        ):
+            if (
+                candidate is not None
+                and callable(getattr(candidate, "refresh", None))
+                and not any(c is candidate for c, _, _ in patched_creds)
+            ):
+                if getattr(candidate, "valid", True) is False:
+                    import google.auth.transport.requests
+
+                    candidate.refresh(
+                        google.auth.transport.requests.Request(
+                            session=state.requests_session
+                        )
+                    )
+                had_own_refresh = "refresh" in getattr(candidate, "__dict__", {})
+                orig_refresh = candidate.refresh
+
+                def _locked_refresh(*args, _orig=orig_refresh, **kwargs):
+                    with cred_lock:
+                        return _orig(*args, **kwargs)
+
+                try:
+                    setattr(candidate, "refresh", _locked_refresh)
+                    patched_creds.append((candidate, orig_refresh, had_own_refresh))
+                except AttributeError:
+                    pass
+
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=resolved_max_workers
+        ) as executor:
+            futures = [executor.submit(download_data, index) for index in range(count)]
+            completed = False
+            try:
+                for future in concurrent.futures.as_completed(futures):
+                    future.result()
+                completed = True
+            finally:
+                if not completed:
+                    for future in futures:
+                        future.cancel()
+    finally:
+        for candidate, orig_refresh, had_own_refresh in patched_creds:
+            if had_own_refresh:
+                setattr(candidate, "refresh", orig_refresh)
+            elif hasattr(candidate, "__dict__"):
+                candidate.__dict__.pop("refresh", None)
+            else:
+                delattr(candidate, "refresh")
 
     end = time.time()
     print(f"Finished in {end - start} seconds.")
