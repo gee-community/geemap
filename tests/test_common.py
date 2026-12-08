@@ -1365,7 +1365,7 @@ class CommonTest(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as tmpdir,
-            mock.patch.dict(sys.modules, {"joblib": None}),
+            mock.patch.dict(sys.modules, {"joblib": None, "geedim": None}),
             mock.patch.object(common.ee.data, "_get_state", return_value=state),
             mock.patch.object(common.coreutils, "ee_initialize") as mock_init,
             mock.patch.object(
@@ -1825,8 +1825,8 @@ class CommonTest(unittest.TestCase):
                 )
             submitted_future.cancel.assert_called_once()
 
-    def test_download_ee_image_tiles_parallel_geedim_max_requests(self):
-        """Tests max_requests bounding for modern geedim and caller overrides."""
+    def test_download_ee_image_tiles_parallel_geedim_concurrency(self):
+        """Tests max_requests (modern geedim) and num_threads (legacy geedim)."""
         image = mock.MagicMock(spec=ee.Image)
         features = self._make_mock_features(2)
         state = self._make_mock_state()
@@ -1836,10 +1836,15 @@ class CommonTest(unittest.TestCase):
             def download(self, filename, overwrite=False, max_requests=32):
                 pass
 
-        fake_geedim = mock.Mock(download=mock.Mock(BaseImage=_ModernBaseImage))
+        class _LegacyBaseImage:
+
+            def download(self, filename, overwrite=False, num_threads=None):
+                pass
+
+        modern_geedim = mock.Mock(download=mock.Mock(BaseImage=_ModernBaseImage))
+        legacy_geedim = mock.Mock(download=mock.Mock(BaseImage=_LegacyBaseImage))
         with (
             tempfile.TemporaryDirectory() as tmpdir,
-            mock.patch.dict(sys.modules, {"geedim": fake_geedim}),
             mock.patch.object(common.ee.data, "_get_state", return_value=state),
             mock.patch.object(
                 common.ee,
@@ -1850,20 +1855,28 @@ class CommonTest(unittest.TestCase):
             ),
             mock.patch.object(common, "download_ee_image") as mock_download,
         ):
-            common.download_ee_image_tiles_parallel(
-                image, features, out_dir=tmpdir
-            )
-            self.assertIsNone(mock_download.call_args_list[-1].args[9])
-            self.assertEqual(
-                mock_download.call_args_list[-1].kwargs, {"max_requests": 1}
-            )
+            with mock.patch.dict(sys.modules, {"geedim": modern_geedim}):
+                common.download_ee_image_tiles_parallel(
+                    image, features, out_dir=tmpdir
+                )
+                self.assertIsNone(mock_download.call_args_list[-1].args[9])
+                self.assertEqual(
+                    mock_download.call_args_list[-1].kwargs, {"max_requests": 1}
+                )
 
-            common.download_ee_image_tiles_parallel(
-                image, features, out_dir=tmpdir, max_requests=5
-            )
-            self.assertEqual(
-                mock_download.call_args_list[-1].kwargs, {"max_requests": 5}
-            )
+                common.download_ee_image_tiles_parallel(
+                    image, features, out_dir=tmpdir, max_requests=5
+                )
+                self.assertEqual(
+                    mock_download.call_args_list[-1].kwargs, {"max_requests": 5}
+                )
+
+            with mock.patch.dict(sys.modules, {"geedim": legacy_geedim}):
+                common.download_ee_image_tiles_parallel(
+                    image, features, out_dir=tmpdir
+                )
+                self.assertEqual(mock_download.call_args_list[-1].args[9], 1)
+                self.assertEqual(mock_download.call_args_list[-1].kwargs, {})
 
     def test_download_ee_image_tiles_parallel_overlapping_credential_lock(self):
         """Tests refcounted credential refresh locking across overlapping calls."""
