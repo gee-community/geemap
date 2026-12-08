@@ -19,6 +19,7 @@ import decimal
 import functools
 import glob
 import importlib.resources
+import inspect
 import io
 import itertools
 import json
@@ -12402,6 +12403,114 @@ def download_ee_image_tiles(
     print(f"Downloaded {count} tiles in {time.time() - start} seconds.")
 
 
+_EE_CREDENTIAL_PATCH_GUARD = threading.Lock()
+_EE_CREDENTIAL_REFRESH_LOCK = threading.RLock()
+_ACTIVE_CREDENTIAL_REFRESH_PATCHES: dict[int, list[Any]] = {}
+
+
+@contextlib.contextmanager
+def _lock_ee_credential_refresh(state: Any):
+    """Pre-warms and serializes EE credential refreshes across overlapping calls."""
+    acquired_keys: list[int] = []
+    candidates = (
+        state.credentials,
+        getattr(
+            getattr(state.cloud_api_resource, "_http", None),
+            "credentials",
+            None,
+        ),
+        getattr(
+            getattr(state.cloud_api_resource_raw, "_http", None),
+            "credentials",
+            None,
+        ),
+    )
+    try:
+        for candidate in candidates:
+            if candidate is None or not callable(getattr(candidate, "refresh", None)):
+                continue
+            key = id(candidate)
+            if key in acquired_keys:
+                continue
+            with _EE_CREDENTIAL_PATCH_GUARD:
+                entry = _ACTIVE_CREDENTIAL_REFRESH_PATCHES.get(key)
+                if entry is not None:
+                    entry[3] += 1
+                    acquired_keys.append(key)
+                else:
+                    had_own_refresh = "refresh" in getattr(candidate, "__dict__", {})
+                    orig_refresh = candidate.refresh
+
+                    def _locked_refresh(*args, _orig=orig_refresh, **kwargs):
+                        with _EE_CREDENTIAL_REFRESH_LOCK:
+                            return _orig(*args, **kwargs)
+
+                    try:
+                        setattr(candidate, "refresh", _locked_refresh)
+                    except AttributeError:
+                        continue
+                    _ACTIVE_CREDENTIAL_REFRESH_PATCHES[key] = [
+                        candidate,
+                        orig_refresh,
+                        had_own_refresh,
+                        1,
+                    ]
+                    acquired_keys.append(key)
+
+            if getattr(candidate, "valid", True) is False:
+                import google.auth.transport.requests
+
+                candidate.refresh(
+                    google.auth.transport.requests.Request(
+                        session=state.requests_session
+                    )
+                )
+        yield
+    finally:
+        with _EE_CREDENTIAL_PATCH_GUARD:
+            for key in reversed(acquired_keys):
+                entry = _ACTIVE_CREDENTIAL_REFRESH_PATCHES.get(key)
+                if entry is None:
+                    continue
+                entry[3] -= 1
+                if entry[3] <= 0:
+                    candidate, orig_refresh, had_own_refresh, _ = entry
+                    if had_own_refresh:
+                        setattr(candidate, "refresh", orig_refresh)
+                    elif hasattr(candidate, "__dict__"):
+                        candidate.__dict__.pop("refresh", None)
+                    else:
+                        delattr(candidate, "refresh")
+                    _ACTIVE_CREDENTIAL_REFRESH_PATCHES.pop(key, None)
+
+
+def _resolve_tile_concurrency_args(
+    num_threads: int | None,
+    resolved_max_workers: int,
+    tile_kwargs: dict[str, Any],
+) -> tuple[int | None, dict[str, Any]]:
+    """Bounds nested geedim request concurrency for parallel tile downloads."""
+    resolved_kwargs = dict(tile_kwargs)
+    if (
+        num_threads is not None
+        or resolved_max_workers <= 1
+        or "max_requests" in resolved_kwargs
+    ):
+        return num_threads, resolved_kwargs
+
+    try:
+        import geedim as gd  # pyrefly: ignore[missing-import]
+
+        params = inspect.signature(gd.download.BaseImage.download).parameters
+        if "max_requests" in params:
+            resolved_kwargs["max_requests"] = 1
+            return None, resolved_kwargs
+    except (ImportError, AttributeError, TypeError, ValueError):
+        pass
+
+    return 1, resolved_kwargs
+
+
 def download_ee_image_tiles_parallel(
     image: ee.Image,
     features: ee.FeatureCollection,
@@ -12459,9 +12568,10 @@ def download_ee_image_tiles_parallel(
             `uint32`, `int32`, `float32`, or `float64`). Defaults to auto select a
             minimum size type that can represent the range of pixel values.
         overwrite: Overwrite the destination file if it exists. Defaults to True.
-        num_threads: Number of tiles to download concurrently per image inside
-            ``geedim``. When None and multiple features are downloaded concurrently,
-            defaults to 1 to avoid nested thread-pool rate-limit spikes.
+        num_threads: Number of tiles to download concurrently per image for legacy
+            ``geedim`` versions. When None and multiple features are downloaded
+            concurrently, sets ``max_requests=1`` on modern ``geedim`` (or
+            ``num_threads=1`` on legacy ``geedim``) unless ``max_requests`` is passed.
         max_tile_size: Maximum tile size (MB). If None, defaults to the Earth Engine
             download size limit (32 MB).
         max_tile_dim: Maximum tile width/height (pixels). If None, defaults to Earth
@@ -12587,8 +12697,8 @@ def download_ee_image_tiles_parallel(
     resolved_max_workers = (
         min(max_workers, count) if max_workers is not None else min(4, count)
     )
-    effective_num_threads = (
-        1 if num_threads is None and resolved_max_workers > 1 else num_threads
+    effective_num_threads, tile_kwargs = _resolve_tile_concurrency_args(
+        num_threads, resolved_max_workers, kwargs
     )
 
     def download_data(index: int) -> None:
@@ -12612,75 +12722,29 @@ def download_ee_image_tiles_parallel(
             shape,
             scale_offset,
             unmask_value,
-            **kwargs,
+            **tile_kwargs,
         )
 
-    # Pre-warm and serialize Credentials.refresh() across worker threads.
     # pylint: disable-next=protected-access
     state = ee.data._get_state()
-    cred_lock = threading.Lock()
-    patched_creds: list[tuple[Any, Any, bool]] = []
-    try:
-        for candidate in (
-            state.credentials,
-            getattr(
-                getattr(state.cloud_api_resource, "_http", None),
-                "credentials",
-                None,
-            ),
-            getattr(
-                getattr(state.cloud_api_resource_raw, "_http", None),
-                "credentials",
-                None,
-            ),
-        ):
-            if (
-                candidate is not None
-                and callable(getattr(candidate, "refresh", None))
-                and not any(c is candidate for c, _, _ in patched_creds)
-            ):
-                if getattr(candidate, "valid", True) is False:
-                    import google.auth.transport.requests
-
-                    candidate.refresh(
-                        google.auth.transport.requests.Request(
-                            session=state.requests_session
-                        )
-                    )
-                had_own_refresh = "refresh" in getattr(candidate, "__dict__", {})
-                orig_refresh = candidate.refresh
-
-                def _locked_refresh(*args, _orig=orig_refresh, **kwargs):
-                    with cred_lock:
-                        return _orig(*args, **kwargs)
-
-                try:
-                    setattr(candidate, "refresh", _locked_refresh)
-                    patched_creds.append((candidate, orig_refresh, had_own_refresh))
-                except AttributeError:
-                    pass
-
-        with concurrent.futures.ThreadPoolExecutor(
+    with (
+        _lock_ee_credential_refresh(state),
+        concurrent.futures.ThreadPoolExecutor(
             max_workers=resolved_max_workers
-        ) as executor:
-            futures = [executor.submit(download_data, index) for index in range(count)]
-            completed = False
-            try:
-                for future in concurrent.futures.as_completed(futures):
-                    future.result()
-                completed = True
-            finally:
-                if not completed:
-                    for future in futures:
-                        future.cancel()
-    finally:
-        for candidate, orig_refresh, had_own_refresh in patched_creds:
-            if had_own_refresh:
-                setattr(candidate, "refresh", orig_refresh)
-            elif hasattr(candidate, "__dict__"):
-                candidate.__dict__.pop("refresh", None)
-            else:
-                delattr(candidate, "refresh")
+        ) as executor,
+    ):
+        futures: list[concurrent.futures.Future[None]] = []
+        completed = False
+        try:
+            for index in range(count):
+                futures.append(executor.submit(download_data, index))
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+            completed = True
+        finally:
+            if not completed:
+                for future in futures:
+                    future.cancel()
 
     end = time.time()
     print(f"Finished in {end - start} seconds.")

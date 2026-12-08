@@ -1803,6 +1803,88 @@ class CommonTest(unittest.TestCase):
                 )
             self.assertEqual(queued_future.cancel.call_count, 2)
 
+        submitted_future = mock.Mock()
+        submit_fail_executor = mock.MagicMock()
+        submit_fail_executor.__enter__.return_value = submit_fail_executor
+        submit_fail_executor.submit.side_effect = [
+            submitted_future,
+            RuntimeError("submit failed"),
+        ]
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+            mock.patch.object(
+                concurrent.futures,
+                "ThreadPoolExecutor",
+                return_value=submit_fail_executor,
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "submit failed"):
+                common.download_ee_image_tiles_parallel(
+                    image, failing_features, out_dir=tmpdir, max_workers=2
+                )
+            submitted_future.cancel.assert_called_once()
+
+    def test_download_ee_image_tiles_parallel_geedim_max_requests(self):
+        """Tests max_requests bounding for modern geedim and caller overrides."""
+        image = mock.MagicMock(spec=ee.Image)
+        features = self._make_mock_features(2)
+        state = self._make_mock_state()
+
+        class _ModernBaseImage:
+
+            def download(self, filename, overwrite=False, max_requests=32):
+                pass
+
+        fake_geedim = mock.Mock(download=mock.Mock(BaseImage=_ModernBaseImage))
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.dict(sys.modules, {"geedim": fake_geedim}),
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+            mock.patch.object(
+                common.ee,
+                "Feature",
+                side_effect=lambda raw: mock.Mock(
+                    geometry=mock.Mock(return_value=f"geom_{raw}")
+                ),
+            ),
+            mock.patch.object(common, "download_ee_image") as mock_download,
+        ):
+            common.download_ee_image_tiles_parallel(
+                image, features, out_dir=tmpdir
+            )
+            self.assertIsNone(mock_download.call_args_list[-1].args[9])
+            self.assertEqual(
+                mock_download.call_args_list[-1].kwargs, {"max_requests": 1}
+            )
+
+            common.download_ee_image_tiles_parallel(
+                image, features, out_dir=tmpdir, max_requests=5
+            )
+            self.assertEqual(
+                mock_download.call_args_list[-1].kwargs, {"max_requests": 5}
+            )
+
+    def test_download_ee_image_tiles_parallel_overlapping_credential_lock(self):
+        """Tests refcounted credential refresh locking across overlapping calls."""
+
+        class _FakeCreds:
+            valid = True
+
+            def refresh(self, request):
+                return request
+
+        creds = _FakeCreds()
+        state = self._make_mock_state(credentials=creds)
+        with common._lock_ee_credential_refresh(state):
+            wrapper_a = creds.refresh
+            self.assertIsNot(wrapper_a, _FakeCreds.refresh.__get__(creds, _FakeCreds))
+            with common._lock_ee_credential_refresh(state):
+                self.assertIs(creds.refresh, wrapper_a)
+            self.assertIs(creds.refresh, wrapper_a)
+        self.assertNotIn("refresh", creds.__dict__)
+        self.assertEqual(common._ACTIVE_CREDENTIAL_REFRESH_PATCHES, {})
+
     # TODO: test_download_ee_image_collection
 
     def test_get_palette_colors(self):
