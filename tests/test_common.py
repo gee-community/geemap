@@ -1402,9 +1402,11 @@ class CommonTest(unittest.TestCase):
                 self.assertEqual(kwargs, {"extra_opt": "value"})
 
     def test_download_ee_image_tiles_parallel_column_and_prefix(self):
-        """Tests column names, int values, out_dir=None, and collision checks."""
+        """Tests column names, sanitization, out_dir containment, and collisions."""
         image = mock.MagicMock(spec=ee.Image)
-        features = self._make_mock_features(2, column_values=["zone/a", 42])
+        features = self._make_mock_features(
+            4, column_values=["zone/a", "dir\\b", "2026:01", 42]
+        )
         state = self._make_mock_state()
 
         with (
@@ -1430,11 +1432,13 @@ class CommonTest(unittest.TestCase):
                 filenames,
                 {
                     os.path.join(tmpdir, "tile_zone_a.tif"),
+                    os.path.join(tmpdir, "tile_dir_b.tif"),
+                    os.path.join(tmpdir, "tile_2026_01.tif"),
                     os.path.join(tmpdir, "tile_42.tif"),
                 },
             )
 
-        colliding_features = self._make_mock_features(2, column_values=["a/b", "a_b"])
+        colliding_features = self._make_mock_features(2, column_values=["a/b", "a\\b"])
         with (
             tempfile.TemporaryDirectory() as tmpdir,
             mock.patch.object(common.ee.data, "_get_state", return_value=state),
@@ -1443,6 +1447,88 @@ class CommonTest(unittest.TestCase):
                 common.download_ee_image_tiles_parallel(
                     image, colliding_features, out_dir=tmpdir, column="name"
                 )
+
+        case_features = self._make_mock_features(2, column_values=["TileA", "tilea"])
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+            mock.patch.object(os.path, "normcase", side_effect=str.lower),
+        ):
+            with self.assertRaisesRegex(ValueError, "Duplicate output filename"):
+                common.download_ee_image_tiles_parallel(
+                    image, case_features, out_dir=tmpdir, column="name"
+                )
+
+        escaping_features = self._make_mock_features(1, column_values=["tile"])
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+        ):
+            out_sub = os.path.join(tmpdir, "foo")
+            with self.assertRaisesRegex(ValueError, "escapes output directory"):
+                common.download_ee_image_tiles_parallel(
+                    image,
+                    escaping_features,
+                    out_dir=out_sub,
+                    prefix="../foo_bar/",
+                    column="name",
+                )
+            with self.assertRaisesRegex(ValueError, "null byte"):
+                common.download_ee_image_tiles_parallel(
+                    image,
+                    escaping_features,
+                    out_dir=out_sub,
+                    prefix="bad\x00",
+                    column="name",
+                )
+
+        null_name_features = self._make_mock_features(1, column_values=["bad\x00tile"])
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+        ):
+            with self.assertRaisesRegex(ValueError, "null byte"):
+                common.download_ee_image_tiles_parallel(
+                    image, null_name_features, out_dir=tmpdir, column="name"
+                )
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+            mock.patch.object(
+                os.path, "commonpath", side_effect=ValueError("different drives")
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "escapes output directory"):
+                common.download_ee_image_tiles_parallel(
+                    image, escaping_features, out_dir=tmpdir, column="name"
+                )
+
+        if hasattr(os, "symlink"):
+            with (
+                self.subTest("symlinks"),
+                tempfile.TemporaryDirectory() as tmpdir,
+                mock.patch.object(common.ee.data, "_get_state", return_value=state),
+            ):
+                out_sub = os.path.join(tmpdir, "tiles")
+                os.makedirs(out_sub)
+                outside = os.path.join(tmpdir, "outside.tif")
+                try:
+                    os.symlink(outside, os.path.join(out_sub, "escape.tif"))
+                except (OSError, NotImplementedError) as exc:
+                    self.skipTest(f"Symlinks unavailable: {exc}")
+                sym_escape = self._make_mock_features(1, column_values=["escape"])
+                with self.assertRaisesRegex(ValueError, "escapes output directory"):
+                    common.download_ee_image_tiles_parallel(
+                        image, sym_escape, out_dir=out_sub, column="name"
+                    )
+                target = os.path.join(out_sub, "a.tif")
+                os.symlink(target, os.path.join(out_sub, "b.tif"))
+                sym_dup = self._make_mock_features(2, column_values=["a", "b"])
+                with self.assertRaisesRegex(ValueError, "Duplicate output filename"):
+                    common.download_ee_image_tiles_parallel(
+                        image, sym_dup, out_dir=out_sub, column="name"
+                    )
 
         bad_col_features = self._make_mock_features(2, column_values=["only_one"])
         with (
@@ -1610,17 +1696,34 @@ class CommonTest(unittest.TestCase):
             self.assertIn("existing-proj", mismatch_warnings[1])
             self.assertIn("other-proj", mismatch_warnings[1])
 
-        raw_creds = mock.Mock(valid=False)
+        import gc
+        import weakref
+        import google.auth.transport.requests
+
+        real_request_cls = google.auth.transport.requests.Request
+        received_requests = []
+
+        class _FakeCreds:
+            valid = False
+
+            def refresh(self, request):
+                received_requests.append(request)
+
+        raw_creds = _FakeCreds()
         hv_state = self._make_mock_state(
             cloud_api_user_project="existing-proj",
             cloud_api_base_url=ee.data.HIGH_VOLUME_API_BASE_URL,
         )
+        hv_state.requests_session = mock.Mock()
         hv_state.cloud_api_resource_raw = mock.Mock(
             _http=mock.Mock(credentials=raw_creds)
         )
         with (
             tempfile.TemporaryDirectory() as tmpdir,
             mock.patch.object(common.ee.data, "_get_state", return_value=hv_state),
+            mock.patch.object(
+                google.auth.transport.requests, "Request", wraps=real_request_cls
+            ) as mock_request_cls,
             mock.patch.object(
                 common.ee,
                 "Feature",
@@ -1635,10 +1738,17 @@ class CommonTest(unittest.TestCase):
                 common.download_ee_image_tiles_parallel(
                     image, features, out_dir=tmpdir, project_id="existing-proj"
                 )
+            mock_request_cls.assert_called_once_with()
+            self.assertEqual(len(received_requests), 1)
+            self.assertIsInstance(received_requests[0], real_request_cls)
+            req_ref = weakref.ref(received_requests[0])
+            received_requests.clear()
+            gc.collect()
+            self.assertIsNone(req_ref())
             self.assertEqual(
                 [w for w in caught_ok if issubclass(w.category, UserWarning)], []
             )
-            raw_creds.refresh.assert_called_once()
+            hv_state.requests_session.close.assert_not_called()
 
     def test_download_ee_image_tiles_parallel_max_workers_and_job_args(self):
         """Tests max_workers defaults, overrides, num_threads, and job_args."""
