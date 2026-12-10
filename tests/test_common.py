@@ -1506,13 +1506,17 @@ class CommonTest(unittest.TestCase):
 
         if hasattr(os, "symlink"):
             with (
+                self.subTest("symlinks"),
                 tempfile.TemporaryDirectory() as tmpdir,
                 mock.patch.object(common.ee.data, "_get_state", return_value=state),
             ):
                 out_sub = os.path.join(tmpdir, "tiles")
                 os.makedirs(out_sub)
                 outside = os.path.join(tmpdir, "outside.tif")
-                os.symlink(outside, os.path.join(out_sub, "escape.tif"))
+                try:
+                    os.symlink(outside, os.path.join(out_sub, "escape.tif"))
+                except (OSError, NotImplementedError) as exc:
+                    self.skipTest(f"Symlinks unavailable: {exc}")
                 sym_escape = self._make_mock_features(1, column_values=["escape"])
                 with self.assertRaisesRegex(ValueError, "escapes output directory"):
                     common.download_ee_image_tiles_parallel(
@@ -1693,10 +1697,19 @@ class CommonTest(unittest.TestCase):
             self.assertIn("other-proj", mismatch_warnings[1])
 
         import gc
+        import weakref
         import google.auth.transport.requests
 
         real_request_cls = google.auth.transport.requests.Request
-        raw_creds = mock.Mock(valid=False)
+        received_requests = []
+
+        class _FakeCreds:
+            valid = False
+
+            def refresh(self, request):
+                received_requests.append(request)
+
+        raw_creds = _FakeCreds()
         hv_state = self._make_mock_state(
             cloud_api_user_project="existing-proj",
             cloud_api_base_url=ee.data.HIGH_VOLUME_API_BASE_URL,
@@ -1726,12 +1739,12 @@ class CommonTest(unittest.TestCase):
                     image, features, out_dir=tmpdir, project_id="existing-proj"
                 )
             mock_request_cls.assert_called_once_with()
-            raw_creds.refresh.assert_called_once()
-            self.assertIsInstance(
-                raw_creds.refresh.call_args.args[0], real_request_cls
-            )
-            raw_creds.refresh.reset_mock()
+            self.assertEqual(len(received_requests), 1)
+            self.assertIsInstance(received_requests[0], real_request_cls)
+            req_ref = weakref.ref(received_requests[0])
+            received_requests.clear()
             gc.collect()
+            self.assertIsNone(req_ref())
             self.assertEqual(
                 [w for w in caught_ok if issubclass(w.category, UserWarning)], []
             )
