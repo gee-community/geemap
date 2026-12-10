@@ -12460,11 +12460,7 @@ def _lock_ee_credential_refresh(state: Any):
             if getattr(candidate, "valid", True) is False:
                 import google.auth.transport.requests
 
-                candidate.refresh(
-                    google.auth.transport.requests.Request(
-                        session=state.requests_session
-                    )
-                )
+                candidate.refresh(google.auth.transport.requests.Request())
         yield
     finally:
         with _EE_CREDENTIAL_PATCH_GUARD:
@@ -12681,16 +12677,39 @@ def download_ee_image_tiles_parallel(
         count_len = len(str(count))
         names = [str(i + 1).zfill(count_len) for i in range(count)]
 
+    if "\x00" in prefix:
+        raise ValueError("prefix must not contain null bytes.")
+
+    real_out_dir = os.path.realpath(out_dir)
     filenames = []
     seen_filenames: set[str] = set()
     for index in range(count):
-        tile_name = str(names[index]).replace("/", "_")
+        raw_name = str(names[index])
+        if "\x00" in raw_name:
+            raise ValueError(
+                f"Feature name for tile {index + 1}/{count} contains a null byte."
+            )
+        tile_name = raw_name.replace("/", "_").replace("\\", "_").replace(":", "_")
         filename = os.path.join(out_dir, f"{prefix}{tile_name}.tif")
-        if filename in seen_filenames:
+        real_filename = os.path.realpath(filename)
+        try:
+            is_contained = (
+                os.path.commonpath([real_out_dir, real_filename]) == real_out_dir
+                and real_filename != real_out_dir
+            )
+        except ValueError:
+            is_contained = False
+        if not is_contained:
+            raise ValueError(
+                f"Output filename '{filename}' for tile {index + 1}/{count} "
+                f"escapes output directory '{out_dir}'."
+            )
+        norm_filename = os.path.normcase(real_filename)
+        if norm_filename in seen_filenames:
             raise ValueError(
                 f"Duplicate output filename '{filename}' for tile {index + 1}/{count}."
             )
-        seen_filenames.add(filename)
+        seen_filenames.add(norm_filename)
         filenames.append(filename)
 
     collection = features.toList(count)
