@@ -2,6 +2,7 @@
 
 import base64
 import builtins
+import concurrent.futures
 import importlib.util
 import io
 import math
@@ -10,8 +11,10 @@ import pathlib
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
+import warnings
 import zipfile
 
 import ee
@@ -1322,9 +1325,579 @@ class CommonTest(unittest.TestCase):
     # TODO: test_image_count
     # TODO: test_dynamic_world
     # TODO: test_dynamic_world_s2
-    # TODO: test_download_ee_image
-    # TODO: test_download_ee_image_tiles
-    # TODO: test_download_ee_image_tiles_parallel
+    def _make_mock_features(self, count: int, column_values=None):
+        """Creates a mock ee.FeatureCollection with deterministic tile geometries."""
+        features = mock.MagicMock(spec=ee.FeatureCollection)
+        features.size.return_value.getInfo.return_value = count
+        if column_values is not None:
+            features.aggregate_array.return_value.getInfo.return_value = column_values
+        collection = mock.MagicMock()
+        collection.get.side_effect = lambda idx: f"raw_feature_{idx}"
+        features.toList.return_value = collection
+        return features
+
+    def _make_mock_state(
+        self,
+        *,
+        initialized: bool = True,
+        credentials=None,
+        cloud_api_user_project: str = "test-project",
+        cloud_api_base_url: str = ee.data.HIGH_VOLUME_API_BASE_URL,
+    ):
+        """Creates a mock EEState with explicit attributes."""
+        if credentials is None and initialized:
+            credentials = object()
+        return mock.Mock(
+            initialized=initialized,
+            credentials=credentials,
+            cloud_api_user_project=cloud_api_user_project,
+            cloud_api_base_url=cloud_api_base_url,
+            cloud_api_resource=None,
+            cloud_api_resource_raw=None,
+            requests_session=None,
+        )
+
+    def test_download_ee_image_tiles_parallel_default_names_and_no_joblib(self):
+        """Tests parallel tile download with zero-padded names and no joblib."""
+        image = mock.MagicMock(spec=ee.Image)
+        features = self._make_mock_features(10)
+        state = self._make_mock_state()
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.dict(sys.modules, {"joblib": None, "geedim": None}),
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+            mock.patch.object(common.coreutils, "ee_initialize") as mock_init,
+            mock.patch.object(
+                common.ee,
+                "Feature",
+                side_effect=lambda raw: mock.Mock(
+                    geometry=mock.Mock(return_value=f"geom_{raw}")
+                ),
+            ),
+            mock.patch.object(common, "download_ee_image") as mock_download,
+        ):
+            common.download_ee_image_tiles_parallel(
+                image, features, out_dir=tmpdir, scale=30, extra_opt="value"
+            )
+
+            mock_init.assert_not_called()
+            self.assertEqual(mock_download.call_count, 10)
+            downloaded = {
+                call.args[1]: (call.args[2], call.args[5], call.args[9], call.kwargs)
+                for call in mock_download.call_args_list
+            }
+            expected_paths = {
+                os.path.join(
+                    tmpdir, f"{str(i + 1).zfill(2)}.tif"
+                ): f"geom_raw_feature_{i}"
+                for i in range(10)
+            }
+            self.assertEqual(set(downloaded.keys()), set(expected_paths.keys()))
+            for path, expected_region in expected_paths.items():
+                region, scale, num_threads, kwargs = downloaded[path]
+                self.assertEqual(region, expected_region)
+                self.assertEqual(scale, 30)
+                self.assertEqual(num_threads, 1)
+                self.assertEqual(kwargs, {"extra_opt": "value"})
+
+    def test_download_ee_image_tiles_parallel_column_and_prefix(self):
+        """Tests column names, int values, out_dir=None, and collision checks."""
+        image = mock.MagicMock(spec=ee.Image)
+        features = self._make_mock_features(2, column_values=["zone/a", 42])
+        state = self._make_mock_state()
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(os, "getcwd", return_value=tmpdir),
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+            mock.patch.object(
+                common.ee,
+                "Feature",
+                side_effect=lambda raw: mock.Mock(
+                    geometry=mock.Mock(return_value=f"geom_{raw}")
+                ),
+            ),
+            mock.patch.object(common, "download_ee_image") as mock_download,
+        ):
+            common.download_ee_image_tiles_parallel(
+                image, features, out_dir=None, prefix="tile_", column="name"
+            )
+
+            features.aggregate_array.assert_called_once_with("name")
+            filenames = {call.args[1] for call in mock_download.call_args_list}
+            self.assertEqual(
+                filenames,
+                {
+                    os.path.join(tmpdir, "tile_zone_a.tif"),
+                    os.path.join(tmpdir, "tile_42.tif"),
+                },
+            )
+
+        colliding_features = self._make_mock_features(2, column_values=["a/b", "a_b"])
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+        ):
+            with self.assertRaisesRegex(ValueError, "Duplicate output filename"):
+                common.download_ee_image_tiles_parallel(
+                    image, colliding_features, out_dir=tmpdir, column="name"
+                )
+
+        bad_col_features = self._make_mock_features(2, column_values=["only_one"])
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+        ):
+            with self.assertRaisesRegex(ValueError, "Could not retrieve column"):
+                common.download_ee_image_tiles_parallel(
+                    image, bad_col_features, out_dir=tmpdir, column="name"
+                )
+
+    def test_download_ee_image_tiles_parallel_initializes_once_on_main_thread(self):
+        """Tests uninitialized and API-key EE session initialization behavior."""
+        image = mock.MagicMock(spec=ee.Image)
+        features = self._make_mock_features(3)
+        state = self._make_mock_state(
+            initialized=False,
+            credentials=None,
+            cloud_api_user_project="earthengine-legacy",
+        )
+        call_order = []
+
+        def record_init(**kwargs):
+            self.assertIs(threading.current_thread(), threading.main_thread())
+            call_order.append(("init", kwargs))
+
+        features.size.side_effect = lambda: (
+            call_order.append(("size", None))
+            or mock.Mock(getInfo=mock.Mock(return_value=3))
+        )
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+            mock.patch.object(
+                common.coreutils, "ee_initialize", side_effect=record_init
+            ) as mock_init,
+            mock.patch.object(
+                common.ee,
+                "Feature",
+                side_effect=lambda raw: mock.Mock(
+                    geometry=mock.Mock(return_value=f"geom_{raw}")
+                ),
+            ),
+            mock.patch.object(common, "download_ee_image"),
+        ):
+            common.download_ee_image_tiles_parallel(
+                image, features, out_dir=tmpdir, ee_init=True, project_id="my-project"
+            )
+
+            mock_init.assert_called_once_with(
+                opt_url=ee.data.HIGH_VOLUME_API_BASE_URL,
+                project="my-project",
+            )
+            self.assertEqual(
+                call_order,
+                [
+                    (
+                        "init",
+                        {
+                            "opt_url": ee.data.HIGH_VOLUME_API_BASE_URL,
+                            "project": "my-project",
+                        },
+                    ),
+                    ("size", None),
+                ],
+            )
+
+        api_key_state = mock.Mock(
+            initialized=True,
+            credentials=None,
+            cloud_api_user_project="test-project",
+            cloud_api_base_url=ee.data.HIGH_VOLUME_API_BASE_URL,
+            cloud_api_resource=None,
+            cloud_api_resource_raw=None,
+            requests_session=None,
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(
+                common.ee.data, "_get_state", return_value=api_key_state
+            ),
+            mock.patch.object(common.coreutils, "ee_initialize") as mock_init,
+            mock.patch.object(
+                common.ee,
+                "Feature",
+                side_effect=lambda raw: mock.Mock(
+                    geometry=mock.Mock(return_value=f"geom_{raw}")
+                ),
+            ),
+            mock.patch.object(common, "download_ee_image"),
+        ):
+            common.download_ee_image_tiles_parallel(
+                image, features, out_dir=tmpdir, ee_init=True
+            )
+            mock_init.assert_not_called()
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+            mock.patch.object(common.coreutils, "ee_initialize") as mock_init,
+            mock.patch.object(
+                common.ee,
+                "Feature",
+                side_effect=lambda raw: mock.Mock(
+                    geometry=mock.Mock(return_value=f"geom_{raw}")
+                ),
+            ),
+            mock.patch.object(common, "download_ee_image"),
+        ):
+            common.download_ee_image_tiles_parallel(
+                image, features, out_dir=tmpdir, ee_init=False
+            )
+            mock_init.assert_not_called()
+
+    def test_download_ee_image_tiles_parallel_session_warnings_and_refresh(self):
+        """Tests high-volume and project_id warnings plus main-thread cred refresh."""
+        image = mock.MagicMock(spec=ee.Image)
+        features = self._make_mock_features(2)
+        default_url_state = self._make_mock_state(
+            cloud_api_user_project="existing-proj",
+            cloud_api_base_url="https://earthengine.googleapis.com",
+        )
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(
+                common.ee.data, "_get_state", return_value=default_url_state
+            ),
+            mock.patch.object(common.coreutils, "ee_initialize") as mock_init,
+            mock.patch.object(
+                common.ee,
+                "Feature",
+                side_effect=lambda raw: mock.Mock(
+                    geometry=mock.Mock(return_value=f"geom_{raw}")
+                ),
+            ),
+            mock.patch.object(common, "download_ee_image"),
+        ):
+            with warnings.catch_warnings(record=True) as caught_no_proj:
+                warnings.simplefilter("always")
+                common.download_ee_image_tiles_parallel(
+                    image, features, out_dir=tmpdir
+                )
+            mock_init.assert_not_called()
+            hv_warnings = [
+                str(w.message)
+                for w in caught_no_proj
+                if issubclass(w.category, UserWarning)
+            ]
+            self.assertEqual(len(hv_warnings), 1)
+            self.assertIn("high-volume endpoint", hv_warnings[0])
+
+            with warnings.catch_warnings(record=True) as caught_mismatch:
+                warnings.simplefilter("always")
+                common.download_ee_image_tiles_parallel(
+                    image, features, out_dir=tmpdir, project_id="other-proj"
+                )
+            mismatch_warnings = [
+                str(w.message)
+                for w in caught_mismatch
+                if issubclass(w.category, UserWarning)
+            ]
+            self.assertEqual(len(mismatch_warnings), 2)
+            self.assertIn("existing-proj", mismatch_warnings[1])
+            self.assertIn("other-proj", mismatch_warnings[1])
+
+        raw_creds = mock.Mock(valid=False)
+        hv_state = self._make_mock_state(
+            cloud_api_user_project="existing-proj",
+            cloud_api_base_url=ee.data.HIGH_VOLUME_API_BASE_URL,
+        )
+        hv_state.cloud_api_resource_raw = mock.Mock(
+            _http=mock.Mock(credentials=raw_creds)
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=hv_state),
+            mock.patch.object(
+                common.ee,
+                "Feature",
+                side_effect=lambda raw: mock.Mock(
+                    geometry=mock.Mock(return_value=f"geom_{raw}")
+                ),
+            ),
+            mock.patch.object(common, "download_ee_image"),
+        ):
+            with warnings.catch_warnings(record=True) as caught_ok:
+                warnings.simplefilter("always")
+                common.download_ee_image_tiles_parallel(
+                    image, features, out_dir=tmpdir, project_id="existing-proj"
+                )
+            self.assertEqual(
+                [w for w in caught_ok if issubclass(w.category, UserWarning)], []
+            )
+            raw_creds.refresh.assert_called_once()
+
+    def test_download_ee_image_tiles_parallel_max_workers_and_job_args(self):
+        """Tests max_workers defaults, overrides, num_threads, and job_args."""
+        image = mock.MagicMock(spec=ee.Image)
+        features_10 = self._make_mock_features(10)
+        features_2 = self._make_mock_features(2)
+        features_1 = self._make_mock_features(1)
+        state = self._make_mock_state()
+        real_executor = concurrent.futures.ThreadPoolExecutor
+        observed_max_workers = []
+
+        def spy_executor(*args, **kwargs):
+            observed_max_workers.append(kwargs.get("max_workers"))
+            return real_executor(*args, **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+            mock.patch.object(
+                common.ee,
+                "Feature",
+                side_effect=lambda raw: mock.Mock(
+                    geometry=mock.Mock(return_value=f"geom_{raw}")
+                ),
+            ),
+            mock.patch.object(common, "download_ee_image") as mock_download,
+            mock.patch.object(
+                concurrent.futures, "ThreadPoolExecutor", side_effect=spy_executor
+            ),
+        ):
+            with warnings.catch_warnings(record=True) as caught_default:
+                warnings.simplefilter("always")
+                common.download_ee_image_tiles_parallel(
+                    image, features_10, out_dir=tmpdir
+                )
+            self.assertEqual(
+                [
+                    w
+                    for w in caught_default
+                    if issubclass(w.category, DeprecationWarning)
+                ],
+                [],
+            )
+
+            common.download_ee_image_tiles_parallel(
+                image, features_2, out_dir=tmpdir
+            )
+            common.download_ee_image_tiles_parallel(
+                image, features_1, out_dir=tmpdir, num_threads=None
+            )
+            self.assertIsNone(mock_download.call_args_list[-1].args[9])
+
+            with warnings.catch_warnings(record=True) as caught_precedence:
+                warnings.simplefilter("always")
+                common.download_ee_image_tiles_parallel(
+                    image,
+                    features_10,
+                    out_dir=tmpdir,
+                    max_workers=2,
+                    job_args={"n_jobs": 5},
+                    num_threads=3,
+                )
+            self.assertTrue(
+                any(
+                    issubclass(w.category, DeprecationWarning)
+                    for w in caught_precedence
+                )
+            )
+            self.assertEqual(mock_download.call_args_list[-1].args[9], 3)
+
+            with warnings.catch_warnings(record=True) as caught_legacy:
+                warnings.simplefilter("always")
+                common.download_ee_image_tiles_parallel(
+                    image, features_10, out_dir=tmpdir, job_args={"n_jobs": 3}
+                )
+                common.download_ee_image_tiles_parallel(
+                    image, features_10, out_dir=tmpdir, job_args={"n_jobs": -1}
+                )
+                common.download_ee_image_tiles_parallel(
+                    image, features_10, out_dir=tmpdir, job_args={"n_jobs": True}
+                )
+                common.download_ee_image_tiles_parallel(
+                    image, features_10, out_dir=tmpdir, job_args={}
+                )
+            self.assertEqual(
+                len(
+                    [
+                        w
+                        for w in caught_legacy
+                        if issubclass(w.category, DeprecationWarning)
+                    ]
+                ),
+                4,
+            )
+
+            self.assertEqual(observed_max_workers, [4, 2, 1, 2, 3, 4, 4, 4])
+
+        for bad_workers in (0, -1, True, 1.5):
+            bad_val: object = bad_workers
+            with self.assertRaises(ValueError):
+                common.download_ee_image_tiles_parallel(
+                    image,
+                    features_10,
+                    max_workers=bad_val,  # pyrefly: ignore[bad-argument-type]
+                )
+        bad_job_args: object = "bad"
+        with self.assertRaises(TypeError):
+            common.download_ee_image_tiles_parallel(
+                image,
+                features_10,
+                job_args=bad_job_args,  # pyrefly: ignore[bad-argument-type]
+            )
+
+    def test_download_ee_image_tiles_parallel_errors_and_empty(self):
+        """Tests input validation, empty collections, and future cancellation."""
+        image = mock.MagicMock(spec=ee.Image)
+        with self.assertRaises(ValueError):
+            common.download_ee_image_tiles_parallel(image, "not_a_feature_collection")
+
+        empty_features = self._make_mock_features(0)
+        state = self._make_mock_state()
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+            mock.patch.object(common, "download_ee_image") as mock_download,
+        ):
+            common.download_ee_image_tiles_parallel(
+                image, empty_features, out_dir=tmpdir
+            )
+            empty_features.toList.assert_not_called()
+            mock_download.assert_not_called()
+
+        failing_features = self._make_mock_features(3)
+        queued_future = mock.Mock()
+        failing_future = mock.Mock()
+        failing_future.result.side_effect = RuntimeError("tile failed")
+        fake_executor = mock.MagicMock()
+        fake_executor.__enter__.return_value = fake_executor
+        fake_executor.submit.side_effect = [
+            failing_future,
+            queued_future,
+            queued_future,
+        ]
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+            mock.patch.object(
+                concurrent.futures,
+                "ThreadPoolExecutor",
+                return_value=fake_executor,
+            ),
+            mock.patch.object(
+                concurrent.futures,
+                "as_completed",
+                return_value=[failing_future],
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "tile failed"):
+                common.download_ee_image_tiles_parallel(
+                    image, failing_features, out_dir=tmpdir, max_workers=2
+                )
+            self.assertEqual(queued_future.cancel.call_count, 2)
+
+        submitted_future = mock.Mock()
+        submit_fail_executor = mock.MagicMock()
+        submit_fail_executor.__enter__.return_value = submit_fail_executor
+        submit_fail_executor.submit.side_effect = [
+            submitted_future,
+            RuntimeError("submit failed"),
+        ]
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+            mock.patch.object(
+                concurrent.futures,
+                "ThreadPoolExecutor",
+                return_value=submit_fail_executor,
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "submit failed"):
+                common.download_ee_image_tiles_parallel(
+                    image, failing_features, out_dir=tmpdir, max_workers=2
+                )
+            submitted_future.cancel.assert_called_once()
+
+    def test_download_ee_image_tiles_parallel_geedim_concurrency(self):
+        """Tests max_requests (modern geedim) and num_threads (legacy geedim)."""
+        image = mock.MagicMock(spec=ee.Image)
+        features = self._make_mock_features(2)
+        state = self._make_mock_state()
+
+        class _ModernBaseImage:
+
+            def download(self, filename, overwrite=False, max_requests=32):
+                pass
+
+        class _LegacyBaseImage:
+
+            def download(self, filename, overwrite=False, num_threads=None):
+                pass
+
+        modern_geedim = mock.Mock(download=mock.Mock(BaseImage=_ModernBaseImage))
+        legacy_geedim = mock.Mock(download=mock.Mock(BaseImage=_LegacyBaseImage))
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(common.ee.data, "_get_state", return_value=state),
+            mock.patch.object(
+                common.ee,
+                "Feature",
+                side_effect=lambda raw: mock.Mock(
+                    geometry=mock.Mock(return_value=f"geom_{raw}")
+                ),
+            ),
+            mock.patch.object(common, "download_ee_image") as mock_download,
+        ):
+            with mock.patch.dict(sys.modules, {"geedim": modern_geedim}):
+                common.download_ee_image_tiles_parallel(
+                    image, features, out_dir=tmpdir
+                )
+                self.assertIsNone(mock_download.call_args_list[-1].args[9])
+                self.assertEqual(
+                    mock_download.call_args_list[-1].kwargs, {"max_requests": 1}
+                )
+
+                common.download_ee_image_tiles_parallel(
+                    image, features, out_dir=tmpdir, max_requests=5
+                )
+                self.assertEqual(
+                    mock_download.call_args_list[-1].kwargs, {"max_requests": 5}
+                )
+
+            with mock.patch.dict(sys.modules, {"geedim": legacy_geedim}):
+                common.download_ee_image_tiles_parallel(
+                    image, features, out_dir=tmpdir
+                )
+                self.assertEqual(mock_download.call_args_list[-1].args[9], 1)
+                self.assertEqual(mock_download.call_args_list[-1].kwargs, {})
+
+    def test_download_ee_image_tiles_parallel_overlapping_credential_lock(self):
+        """Tests refcounted credential refresh locking across overlapping calls."""
+
+        class _FakeCreds:
+            valid = True
+
+            def refresh(self, request):
+                return request
+
+        creds = _FakeCreds()
+        state = self._make_mock_state(credentials=creds)
+        with common._lock_ee_credential_refresh(state):
+            wrapper_a = creds.refresh
+            self.assertIsNot(wrapper_a, _FakeCreds.refresh.__get__(creds, _FakeCreds))
+            with common._lock_ee_credential_refresh(state):
+                self.assertIs(creds.refresh, wrapper_a)
+            self.assertIs(creds.refresh, wrapper_a)
+        self.assertNotIn("refresh", creds.__dict__)
+        self.assertEqual(common._ACTIVE_CREDENTIAL_REFRESH_PATCHES, {})
+
     # TODO: test_download_ee_image_collection
 
     def test_get_palette_colors(self):
