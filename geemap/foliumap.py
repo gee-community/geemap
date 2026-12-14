@@ -1926,39 +1926,23 @@ class Map(folium.Map):
         if y not in col_names:
             raise ValueError(f"y must be one of the following: {', '.join(col_names)}")
 
-        for _ in df.itertuples():
+        for _, row in df.iterrows():
             html = ""
             for p in popup:
-                html = (
-                    html
-                    + "<b>"
-                    + p
-                    + "</b>"
-                    + ": "
-                    + str(eval(str("row." + p)))
-                    + "<br>"
-                )
+                html = html + "<b>" + p + "</b>" + ": " + str(row[p]) + "<br>"
             popup_html = folium.Popup(html, min_width=min_width, max_width=max_width)
 
             if tooltip is not None:
                 html = ""
                 for p in tooltip:
-                    html = (
-                        html
-                        + "<b>"
-                        + p
-                        + "</b>"
-                        + ": "
-                        + str(eval(str("row." + p)))
-                        + "<br>"
-                    )
+                    html = html + "<b>" + p + "</b>" + ": " + str(row[p]) + "<br>"
 
                 tooltip_str = folium.Tooltip(html)
             else:
                 tooltip_str = None
 
             folium.CircleMarker(
-                location=[eval(f"row.{y}"), eval(f"row.{x}")],
+                location=[row[y], row[x]],
                 radius=radius,
                 popup=popup_html,
                 tooltip=tooltip_str,
