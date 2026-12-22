@@ -11852,7 +11852,7 @@ def classify(
     # Convert categorical data to numeric
     init_column = None
     value_list = None
-    if np.issubdtype(df[column].dtype, np.object0):  # pyrefly: ignore[missing-attribute]
+    if np.issubdtype(df[column].dtype, np.object_):
         value_list = df[column].unique().tolist()
         value_list.sort()
         df["category"] = df[column].replace(value_list, range(0, len(value_list)))
@@ -11883,10 +11883,7 @@ def classify(
 
     if cmap is None:
         cmap = "Blues"
-    try:
-        cmap = plt.get_cmap(cmap, k)
-    except:
-        cmap = plt.cm.get_cmap(cmap, k)
+    cmap = plt.get_cmap(cmap, k)
     if colors is None:
         colors = [mpl.colors.rgb2hex(cmap(i))[1:] for i in range(cmap.N)]
         colors = ["#" + i for i in colors]
@@ -12885,10 +12882,7 @@ def get_palette_colors(
         n_class: The number of colors. Defaults to None.
         hashtag: Whether to return a list of hex colors. Defaults to False.
     """
-    try:
-        cmap = plt.get_cmap(cmap_name, n_class)
-    except:
-        cmap = plt.cm.get_cmap(cmap_name, n_class)
+    cmap = plt.get_cmap(cmap_name, n_class)
     colors = [mpl.colors.rgb2hex(cmap(i))[1:] for i in range(cmap.N)]
     if hashtag:
         colors = ["#" + i for i in colors]
