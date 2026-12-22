@@ -2047,6 +2047,10 @@ class CommonTest(unittest.TestCase):
         self.assertEqual(result["category"].tolist(), [1, 1, 2, 2, 3, 3])
         self.assertEqual(list(legend.values()), ["#440154", "#21918c", "#fde725"])
 
+        # An unknown colormap name.
+        with self.assertRaises(ValueError):
+            common.classify(df.copy(), "value", cmap="invalid_cmap_name")
+
     # TODO: test_plot_raster
     # TODO: test_plot_raster_3d
 
