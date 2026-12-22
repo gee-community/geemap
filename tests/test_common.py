@@ -19,6 +19,7 @@ import zipfile
 
 import ee
 import ipywidgets
+import pandas as pd
 from PIL import Image
 import psutil
 import requests
@@ -2032,6 +2033,19 @@ class CommonTest(unittest.TestCase):
         # Test invalid cmap name.
         with self.assertRaises(ValueError):
             common.get_palette_colors("invalid_cmap_name")
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("geopandas") is not None
+        and importlib.util.find_spec("mapclassify") is not None,
+        "geopandas and mapclassify are required",
+    )
+    def test_classify(self):
+        df = pd.DataFrame({"value": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]})
+        result, legend = common.classify(
+            df.copy(), "value", cmap="viridis", scheme="EqualInterval", k=3
+        )
+        self.assertEqual(result["category"].tolist(), [1, 1, 2, 2, 3, 3])
+        self.assertEqual(list(legend.values()), ["#440154", "#21918c", "#fde725"])
 
     # TODO: test_plot_raster
     # TODO: test_plot_raster_3d
