@@ -1097,7 +1097,11 @@ class CommonTest(unittest.TestCase):
     # TODO: test_rename_bands
     # TODO: test_bands_to_image_collection
     # TODO: test_find_landsat_by_path_row
-    # TODO: test_str_to_num
+    @mock.patch.object(ee.Number, "parse")
+    def test_str_to_num(self, mock_parse):
+        self.assertEqual(common.str_to_num("42"), mock_parse.return_value)
+        mock_parse.assert_called_once_with("42")
+
     # TODO: test_array_sum
     # TODO: test_array_mean
     # TODO: test_get_annual_NAIP
