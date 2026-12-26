@@ -7948,7 +7948,7 @@ def str_to_num(in_str: str) -> ee.Number:
     Args:
         in_str: The string to convert to a number.
     """
-    return ee.Number.parse(str)  # pyrefly: ignore[bad-argument-type]
+    return ee.Number.parse(in_str)
 
 
 def array_sum(arr):
