@@ -855,10 +855,49 @@ class CommonTest(unittest.TestCase):
     # TODO: test_show_youtube
     # TODO: test_create_colorbar
     # TODO: test_save_colorbar
-    # TODO: test_minimum_bounding_box
+    def test_minimum_bounding_box(self):
+        polygon_coords = [[[-130, 13], [-120, 13], [-120, 32], [-130, 32], [-130, 13]]]
+        feature_geojson = {
+            "type": "Feature",
+            "geometry": {"type": "Polygon", "coordinates": polygon_coords},
+        }
+        bare_geojson = {"type": "Polygon", "coordinates": polygon_coords}
+
+        for geojson in (feature_geojson, bare_geojson):
+            with self.subTest(has_geometry="geometry" in geojson):
+                self.assertEqual(
+                    common.minimum_bounding_box(geojson), ((13, -130), (32, -120))
+                )
+
     # TODO: test_geocode
-    # TODO: test_is_latlon_valid
-    # TODO: test_latlon_from_text
+    def test_is_latlon_valid(self):
+        valid_cases = ["40.2, -100.3", "40.2 -100.3", "-90, -180", "90, 180", "0 0"]
+        for loc in valid_cases:
+            with self.subTest(loc=loc):
+                self.assertTrue(common.is_latlon_valid(loc))
+
+        invalid_cases = ["91, 0", "-91, 0", "0, 181", "0, -181", "invalid"]
+        for loc in invalid_cases:
+            with self.subTest(loc=loc):
+                with mock.patch("builtins.print"):
+                    self.assertFalse(common.is_latlon_valid(loc))
+
+    def test_latlon_from_text(self):
+        valid_cases = [
+            ("40.2, -100.3", (40.2, -100.3)),
+            ("40.2 -100.3", (40.2, -100.3)),
+            ("-90, 180", (-90.0, 180.0)),
+        ]
+        for loc, expected in valid_cases:
+            with self.subTest(loc=loc):
+                self.assertEqual(common.latlon_from_text(loc), expected)
+
+        invalid_cases = ["91, 0", "-91, 0", "0, 181", "invalid", "40.2, abc", "40.2,"]
+        for loc in invalid_cases:
+            with self.subTest(loc=loc):
+                with mock.patch("builtins.print"):
+                    self.assertIsNone(common.latlon_from_text(loc))
+
     # TODO: test_search_ee_data
     # TODO: test_ee_data_thumbnail
     # TODO: test_ee_data_html
@@ -1059,11 +1098,134 @@ class CommonTest(unittest.TestCase):
             list(common.explode([[[1.0, 2.0], [3.0, 4.0]]])), [[1.0, 2.0], [3.0, 4.0]]
         )
 
-    # TODO: test_get_bounds
-    # TODO: test_get_center
+    def test_get_bounds(self):
+        import affine
+
+        self.assertEqual(
+            common.get_bounds({"bbox": [-10, 20, 10, 40]}), (-10, 20, 10, 40)
+        )
+
+        polygon = {
+            "type": "Polygon",
+            "coordinates": [[[0, 10], [5, 10], [5, 20], [0, 20], [0, 10]]],
+        }
+        self.assertEqual(common.get_bounds(polygon), (0, 10, 5, 20))
+        self.assertEqual(common.get_bounds(polygon, north_up=False), (0, 20, 5, 10))
+        self.assertEqual(
+            common.get_bounds({"type": "Feature", "geometry": polygon}), (0, 10, 5, 20)
+        )
+
+        point = {"type": "Point", "coordinates": [-5, 30]}
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "geometry": polygon},
+                {"type": "Feature", "geometry": point},
+            ],
+        }
+        self.assertEqual(common.get_bounds(fc), (-5, 10, 5, 30))
+        self.assertEqual(common.get_bounds(fc, north_up=False), (-5, 30, 5, 10))
+
+        gc = {"type": "GeometryCollection", "geometries": [polygon, point]}
+        self.assertEqual(common.get_bounds(gc), (-5, 10, 5, 30))
+        self.assertEqual(common.get_bounds(gc, north_up=False), (-5, 30, 5, 10))
+
+        transform = affine.Affine.translation(100, 200) * affine.Affine.scale(2, -3)
+        self.assertEqual(
+            common.get_bounds(polygon, transform=transform), (100, 170, 110, 140)
+        )
+
+        with self.assertRaises(ValueError):
+            common.get_bounds({})
+
+    def test_get_center(self):
+        polygon = {
+            "type": "Polygon",
+            "coordinates": [[[-10, 20], [10, 20], [10, 40], [-10, 40], [-10, 20]]],
+        }
+        self.assertEqual(common.get_center(polygon), (0.0, 30.0))
+
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [-2, 4]},
+                },
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [6, 12]},
+                },
+            ],
+        }
+        self.assertEqual(common.get_center(fc), (2.0, 8.0))
+
     # TODO: test_image_props
     # TODO: test_image_stats
-    # TODO: test_adjust_longitude
+    def test_adjust_longitude(self):
+        cases = [
+            (
+                {"geometry": {"type": "Point", "coordinates": [-190, 10]}},
+                {"geometry": {"type": "Point", "coordinates": [170, 10]}},
+            ),
+            (
+                {"geometry": {"type": "Point", "coordinates": [190, 10]}},
+                {"geometry": {"type": "Point", "coordinates": [-170, 10]}},
+            ),
+            (
+                {
+                    "geometry": {
+                        "type": "LineString",
+                        "coordinates": [[-200, 0], [10, 0], [200, 0]],
+                    }
+                },
+                {
+                    "geometry": {
+                        "type": "LineString",
+                        "coordinates": [[160, 0], [10, 0], [-160, 0]],
+                    }
+                },
+            ),
+            (
+                {
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[[-185, 0], [185, 0], [185, 1], [-185, 1]]],
+                    }
+                },
+                {
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[[175, 0], [-175, 0], [-175, 1], [175, 1]]],
+                    }
+                },
+            ),
+            (
+                {"type": "Point", "coordinates": [-210, -5]},
+                {"type": "Point", "coordinates": [150, -5]},
+            ),
+            (
+                {"type": "LineString", "coordinates": [[185, 1], [-185, 2]]},
+                {"type": "LineString", "coordinates": [[-175, 1], [175, 2]]},
+            ),
+            (
+                {
+                    "type": "Polygon",
+                    "coordinates": [[[-190, 0], [190, 0], [0, 1], [-190, 0]]],
+                },
+                {
+                    "type": "Polygon",
+                    "coordinates": [[[170, 0], [-170, 0], [0, 1], [170, 0]]],
+                },
+            ),
+        ]
+        for input_fc, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(common.adjust_longitude(input_fc), expected)
+
+        with mock.patch("builtins.print"):
+            self.assertIsNone(common.adjust_longitude(None))
+
     # TODO: test_zonal_stats
     # TODO: test_zonal_stats_by_group
     # TODO: test_vec_area
@@ -1086,10 +1248,206 @@ class CommonTest(unittest.TestCase):
     # TODO: test_image_value_list
     # TODO: test_image_histogram
     # TODO: test_image_stats_by_zone
-    # TODO: test_latitude_grid
-    # TODO: test_longitude_grid
-    # TODO: test_latlon_grid
-    # TODO: test_fishnet
+    def _build_grid_ee_fakes(self):
+        class FakeNumber:
+            def __init__(self, value):
+                self.value = value
+
+            def add(self, other):
+                other_val = other.value if isinstance(other, FakeNumber) else other
+                return self.value + other_val
+
+        class FakeList:
+            def __init__(self, items):
+                self.items = items
+
+            @staticmethod
+            def sequence(start, end, step=1):
+                items = []
+                current = start
+                while current <= end + 1e-12:
+                    items.append(current)
+                    current += step
+                return FakeList(items)
+
+            def map(self, func):
+                return FakeList([func(item) for item in self.items])
+
+        class FakeGeometry:
+            def __init__(self, bbox=None):
+                self.bbox = bbox
+
+            @staticmethod
+            def BBox(west, south, east, north):
+                return FakeGeometry((west, south, east, north))
+
+            def bounds(self):
+                return self
+
+            def coordinates(self):
+                west, south, east, north = self.bbox
+                coords = [
+                    [
+                        [west, south],
+                        [east, south],
+                        [east, north],
+                        [west, north],
+                        [west, south],
+                    ]
+                ]
+                return mock.Mock(getInfo=lambda: coords)
+
+        class FakeFeature:
+            def __init__(self, geometry, properties=None):
+                self.geometry_obj = geometry
+                self.properties = properties or {}
+
+            def set(self, props):
+                self.properties.update(props)
+                return self
+
+            def geometry(self):
+                return self.geometry_obj
+
+        class FakeFeatureCollection:
+            def __init__(self, items):
+                if isinstance(items, FakeList):
+                    self.features = items.items
+                else:
+                    self.features = items
+                self.filtered_with = None
+
+            def flatten(self):
+                flat = []
+                for item in self.features:
+                    if isinstance(item, FakeFeatureCollection):
+                        flat.extend(item.features)
+                    else:
+                        flat.append(item)
+                return FakeFeatureCollection(flat)
+
+            def filterBounds(self, geom):
+                filtered = FakeFeatureCollection(self.features)
+                filtered.filtered_with = geom
+                return filtered
+
+            def geometry(self):
+                return self.features[0].geometry()
+
+        return FakeNumber, FakeList, FakeGeometry, FakeFeature, FakeFeatureCollection
+
+    def test_latitude_grid(self):
+        FakeNumber, FakeList, FakeGeometry, FakeFeature, FakeFeatureCollection = (
+            self._build_grid_ee_fakes()
+        )
+        with (
+            mock.patch.object(ee, "Number", FakeNumber),
+            mock.patch.object(ee, "List", FakeList),
+            mock.patch.object(ee, "Geometry", FakeGeometry),
+            mock.patch.object(ee, "Feature", FakeFeature),
+            mock.patch.object(ee, "FeatureCollection", FakeFeatureCollection),
+        ):
+            grid = common.latitude_grid(step=10, west=-20, east=20, south=-10, north=20)
+
+        self.assertEqual(len(grid.features), 3)
+        self.assertEqual(
+            [f.properties for f in grid.features],
+            [
+                {"south": -10, "west": -20, "north": 0, "east": 20},
+                {"south": 0, "west": -20, "north": 10, "east": 20},
+                {"south": 10, "west": -20, "north": 20, "east": 20},
+            ],
+        )
+        self.assertEqual(
+            [f.geometry_obj.bbox for f in grid.features],
+            [(-20, -10, 20, 0), (-20, 0, 20, 10), (-20, 10, 20, 20)],
+        )
+
+    def test_longitude_grid(self):
+        FakeNumber, FakeList, FakeGeometry, FakeFeature, FakeFeatureCollection = (
+            self._build_grid_ee_fakes()
+        )
+        with (
+            mock.patch.object(ee, "Number", FakeNumber),
+            mock.patch.object(ee, "List", FakeList),
+            mock.patch.object(ee, "Geometry", FakeGeometry),
+            mock.patch.object(ee, "Feature", FakeFeature),
+            mock.patch.object(ee, "FeatureCollection", FakeFeatureCollection),
+        ):
+            grid = common.longitude_grid(
+                step=15, west=-30, east=30, south=-10, north=10
+            )
+
+        self.assertEqual(len(grid.features), 4)
+        self.assertEqual(
+            [f.properties for f in grid.features],
+            [
+                {"south": -10, "west": -30, "north": 10, "east": -15},
+                {"south": -10, "west": -15, "north": 10, "east": 0},
+                {"south": -10, "west": 0, "north": 10, "east": 15},
+                {"south": -10, "west": 15, "north": 10, "east": 30},
+            ],
+        )
+
+    def test_latlon_grid(self):
+        FakeNumber, FakeList, FakeGeometry, FakeFeature, FakeFeatureCollection = (
+            self._build_grid_ee_fakes()
+        )
+        with (
+            mock.patch.object(ee, "Number", FakeNumber),
+            mock.patch.object(ee, "List", FakeList),
+            mock.patch.object(ee, "Geometry", FakeGeometry),
+            mock.patch.object(ee, "Feature", FakeFeature),
+            mock.patch.object(ee, "FeatureCollection", FakeFeatureCollection),
+        ):
+            grid = common.latlon_grid(
+                lat_step=10, lon_step=20, west=-20, east=20, south=-10, north=10
+            )
+
+        self.assertEqual(len(grid.features), 4)
+        self.assertEqual(
+            [f.geometry_obj.bbox for f in grid.features],
+            [
+                (-20, -10, 0, 0),
+                (0, -10, 20, 0),
+                (-20, 0, 0, 10),
+                (0, 0, 20, 10),
+            ],
+        )
+
+    def test_fishnet(self):
+        FakeNumber, FakeList, FakeGeometry, FakeFeature, FakeFeatureCollection = (
+            self._build_grid_ee_fakes()
+        )
+        geom = FakeGeometry((0, 0, 10, 20))
+        feature = FakeFeature(geom)
+        fc = FakeFeatureCollection([feature])
+
+        with (
+            mock.patch.object(ee, "Number", FakeNumber),
+            mock.patch.object(ee, "List", FakeList),
+            mock.patch.object(ee, "Geometry", FakeGeometry),
+            mock.patch.object(ee, "Feature", FakeFeature),
+            mock.patch.object(ee, "FeatureCollection", FakeFeatureCollection),
+        ):
+            result = common.fishnet(geom, rows=2, cols=2, delta=0, intersect=True)
+            self.assertEqual(len(result.features), 4)
+            self.assertIs(result.filtered_with, geom)
+
+            result_fc = common.fishnet(fc, rows=2, cols=2, delta=0, intersect=False)
+            self.assertEqual(len(result_fc.features), 4)
+            self.assertIsNone(result_fc.filtered_with)
+
+            with mock.patch.object(common, "ee_export_vector") as mock_export:
+                exported = common.fishnet(
+                    feature, rows=2, cols=2, delta=0, output="fishnet.shp"
+                )
+            self.assertIsNone(exported)
+            mock_export.assert_called_once()
+
+            with self.assertRaises(ValueError):
+                common.fishnet(123)
+
     # TODO: test_extract_values_to_points
     # TODO: test_extract_timeseries_to_point
     # TODO: test_image_reclassify
@@ -2233,7 +2591,22 @@ class CommonTest(unittest.TestCase):
         self.assertAlmostEqual(lng, 10, places=4)
         self.assertAlmostEqual(lat, 20, places=4)
 
-    # TODO: test_bounds_to_xy_range
+    def test_bounds_to_xy_range(self):
+        expected = (
+            common.lnglat_to_meters(-10, -20)[0],
+            common.lnglat_to_meters(10, 20)[0],
+        ), (
+            common.lnglat_to_meters(-10, -20)[1],
+            common.lnglat_to_meters(10, 20)[1],
+        )
+        self.assertEqual(common.bounds_to_xy_range([-10, -20, 10, 20]), expected)
+        self.assertEqual(common.bounds_to_xy_range((-10, -20, 10, 20)), expected)
+        self.assertEqual(common.bounds_to_xy_range([(-20, -10), (20, 10)]), expected)
+
+        with self.assertRaises(ValueError):
+            common.bounds_to_xy_range([1, 2, 3])
+        with self.assertRaises(TypeError):
+            common.bounds_to_xy_range("invalid")
 
     def test_center_zoom_to_xy_range(self):
         x_range, y_range = common.center_zoom_to_xy_range(center=(0, 0), zoom=2)
@@ -2248,7 +2621,48 @@ class CommonTest(unittest.TestCase):
         self.assertAlmostEqual(y_range[0], -4163881.1441, places=4)
         self.assertAlmostEqual(y_range[1], 4163881.1441, places=4)
 
-    # TODO: test_get_geometry_coords
+    def test_get_geometry_coords(self):
+        from shapely.geometry import LineString, MultiPolygon, Point, Polygon
+
+        poly = MultiPolygon([Polygon([(0, 1), (2, 1), (2, 3), (0, 3), (0, 1)])])
+        line = LineString([(1, 2), (3, 4)])
+        pt = Point(5, 6)
+
+        self.assertEqual(
+            common.get_geometry_coords({"geom": poly}, "geom", "x", "Polygon"),
+            [0.0, 2.0, 2.0, 0.0, 0.0],
+        )
+        self.assertEqual(
+            common.get_geometry_coords({"geom": poly}, "geom", "y", "MultiPolygon"),
+            [1.0, 1.0, 3.0, 3.0, 1.0],
+        )
+        self.assertEqual(
+            common.get_geometry_coords({"geom": line}, "geom", "x", "LineString"),
+            [1.0, 3.0],
+        )
+        self.assertEqual(
+            common.get_geometry_coords({"geom": line}, "geom", "y", "LineString"),
+            [2.0, 4.0],
+        )
+        self.assertEqual(
+            common.get_geometry_coords({"geom": pt}, "geom", "x", "Point"), 5.0
+        )
+        self.assertEqual(
+            common.get_geometry_coords({"geom": pt}, "geom", "y", "Point"), 6.0
+        )
+
+        self.assertAlmostEqual(
+            common.get_geometry_coords(
+                {"geom": pt}, "geom", "x", "Point", mercator=True
+            ),
+            common.lnglat_to_meters(5.0, 0)[0],
+        )
+        self.assertAlmostEqual(
+            common.get_geometry_coords(
+                {"geom": pt}, "geom", "y", "Point", mercator=True
+            ),
+            common.lnglat_to_meters(0, 6.0)[1],
+        )
 
     def test_landsat_scaling(self):
         image = mock.MagicMock(spec=ee.Image)
@@ -2359,7 +2773,33 @@ class CommonTest(unittest.TestCase):
     # TODO: test_tms_to_geotiff
     # TODO: test_tif_to_jp2
     # TODO: test_ee_to_geotiff
-    # TODO: test_create_grid
+    def test_create_grid(self):
+        mock_geom = mock.MagicMock(spec=ee.Geometry)
+        mock_proj = mock.Mock(name="proj")
+        mock_geom.projection.return_value = mock_proj
+        mock_geom.coveringGrid.return_value = "grid-result"
+
+        self.assertEqual(common.create_grid(mock_geom, 1000), "grid-result")
+        mock_geom.coveringGrid.assert_called_once_with(mock_proj, 1000)
+
+        mock_fc = mock.MagicMock(spec=ee.FeatureCollection)
+        mock_fc.geometry.return_value = mock_geom
+        mock_geom.coveringGrid.reset_mock()
+        self.assertEqual(
+            common.create_grid(mock_fc, 500, proj="EPSG:3857"), "grid-result"
+        )
+        mock_geom.coveringGrid.assert_called_once_with("EPSG:3857", 500)
+
+        mock_img = mock.MagicMock(spec=ee.Image)
+        mock_img.geometry.return_value = mock_geom
+        mock_geom.coveringGrid.reset_mock()
+        self.assertEqual(
+            common.create_grid(mock_img, 250, proj="EPSG:4326"), "grid-result"
+        )
+        mock_geom.coveringGrid.assert_called_once_with("EPSG:4326", 250)
+
+        with self.assertRaises(ValueError):
+            common.create_grid("invalid", 100)
 
     def test_jslink_slider_label(self):
         int_slider = ipywidgets.IntSlider(value=5)
