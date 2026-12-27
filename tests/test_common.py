@@ -5,7 +5,6 @@ import builtins
 import concurrent.futures
 import importlib.util
 import io
-import math
 import os
 import pathlib
 import shutil
@@ -2195,14 +2194,17 @@ class CommonTest(unittest.TestCase):
             common.zoom_level_resolution(zoom=10, latitude=0), 152.8740625, places=4
         )
         self.assertAlmostEqual(
-            common.zoom_level_resolution(zoom=10, latitude=math.pi / 3),
+            common.zoom_level_resolution(zoom=10, latitude=60),
             76.43703125,
             places=4,
         )
         self.assertAlmostEqual(
-            common.zoom_level_resolution(zoom=10, latitude=-math.pi / 3),
+            common.zoom_level_resolution(zoom=10, latitude=-60),
             76.43703125,
             places=4,
+        )
+        self.assertAlmostEqual(
+            common.zoom_level_resolution(zoom=10, latitude=90), 0, places=4
         )
 
     def test_lnglat_to_meters(self):

@@ -14338,9 +14338,9 @@ def zoom_level_resolution(zoom: int, latitude: float = 0.0) -> float:
 
     Args:
         zoom: The zoom level.
-        latitude: The latitude.
+        latitude: The latitude in decimal degrees.
     """
-    resolution = 156543.04 * math.cos(latitude) / math.pow(2, zoom)
+    resolution = 156543.04 * math.cos(math.radians(latitude)) / math.pow(2, zoom)
     return abs(resolution)
 
 
