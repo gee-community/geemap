@@ -29,7 +29,7 @@ import pandas as pd
 import requests
 import xarray as xr
 
-from . import basemaps
+from .basemaps import xyz_to_folium
 from . import common
 from .common import *
 from .conversion import *
@@ -43,7 +43,7 @@ if not coreutils.in_colab_shell():
     from .plot import *
 
 
-basemaps = box.Box(basemaps.xyz_to_folium(), frozen_box=True)
+basemaps = box.Box(xyz_to_folium(), frozen_box=True)
 
 
 class Map(folium.Map):
