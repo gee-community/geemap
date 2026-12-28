@@ -1775,7 +1775,7 @@ ai = [
     { name = "google-api-core" },
     { name = "google-cloud-aiplatform" },
     { name = "google-cloud-storage" },
-    { name = "google-generativeai" },
+    { name = "google-genai" },
     { name = "iso8601" },
     { name = "langchain" },
     { name = "langchain-community" },
@@ -1794,7 +1794,7 @@ all = [
     { name = "google-api-core" },
     { name = "google-cloud-aiplatform" },
     { name = "google-cloud-storage" },
-    { name = "google-generativeai" },
+    { name = "google-genai" },
     { name = "googledrivedownloader" },
     { name = "gradio" },
     { name = "h3" },
@@ -2013,8 +2013,8 @@ requires-dist = [
     { name = "google-cloud-aiplatform", marker = "extra == 'all'" },
     { name = "google-cloud-storage", marker = "extra == 'ai'" },
     { name = "google-cloud-storage", marker = "extra == 'all'" },
-    { name = "google-generativeai", marker = "extra == 'ai'" },
-    { name = "google-generativeai", marker = "extra == 'all'" },
+    { name = "google-genai", marker = "extra == 'ai'" },
+    { name = "google-genai", marker = "extra == 'all'" },
     { name = "googledrivedownloader", marker = "extra == 'all'" },
     { name = "googledrivedownloader", marker = "extra == 'extra'" },
     { name = "gradio", marker = "extra == 'all'" },
@@ -2289,21 +2289,6 @@ wheels = [
 ]
 
 [[package]]
-name = "google-ai-generativelanguage"
-version = "0.6.15"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "google-api-core", extra = ["grpc"] },
-    { name = "google-auth" },
-    { name = "proto-plus" },
-    { name = "protobuf" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/11/d1/48fe5d7a43d278e9f6b5ada810b0a3530bbeac7ed7fcbcd366f932f05316/google_ai_generativelanguage-0.6.15.tar.gz", hash = "sha256:8f6d9dc4c12b065fe2d0289026171acea5183ebf2d0b11cefe12f3821e159ec3", size = 1375443, upload-time = "2025-01-13T21:50:47.459Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/7c/a3/67b8a6ff5001a1d8864922f2d6488dc2a14367ceb651bc3f09a947f2f306/google_ai_generativelanguage-0.6.15-py3-none-any.whl", hash = "sha256:5a03ef86377aa184ffef3662ca28f19eeee158733e45d7947982eb953c6ebb6c", size = 1327356, upload-time = "2025-01-13T21:50:44.174Z" },
-]
-
-[[package]]
 name = "google-api-core"
 version = "2.24.1"
 source = { registry = "https://pypi.org/simple" }
@@ -2493,25 +2478,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/46/d7/07ec5dadd0741f09e89f3ff5f0ce051ce2aa3a76797699d661dc88def077/google_genai-1.63.0.tar.gz", hash = "sha256:dc76cab810932df33cbec6c7ef3ce1538db5bef27aaf78df62ac38666c476294", size = 491970, upload-time = "2026-02-11T23:46:28.472Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/82/c8/ba32159e553fab787708c612cf0c3a899dafe7aca81115d841766e3bfe69/google_genai-1.63.0-py3-none-any.whl", hash = "sha256:6206c13fc20f332703ca7375bea7c191c82f95d6781c29936c6982d86599b359", size = 724747, upload-time = "2026-02-11T23:46:26.697Z" },
-]
-
-[[package]]
-name = "google-generativeai"
-version = "0.8.4"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "google-ai-generativelanguage" },
-    { name = "google-api-core" },
-    { name = "google-api-python-client" },
-    { name = "google-auth" },
-    { name = "protobuf" },
-    { name = "pydantic" },
-    { name = "tqdm" },
-    { name = "typing-extensions", version = "4.12.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
-    { name = "typing-extensions", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
-]
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/9b/b0/6c6af327a8a6ef3be6fe79be1d6f1e2914d6c363aa6b081b93396f4460a7/google_generativeai-0.8.4-py3-none-any.whl", hash = "sha256:e987b33ea6decde1e69191ddcaec6ef974458864d243de7191db50c21a7c5b82", size = 175409, upload-time = "2025-01-21T00:51:50.361Z" },
 ]
 
 [[package]]
