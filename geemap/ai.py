@@ -1,6 +1,7 @@
 """This module contains functions for interacting with AI models.
 
-The Genie class source code is adapted from the ee_genie.ipynb at <https://bit.ly/3YEm7B6>.
+The Genie class source code is adapted from the ee_genie.ipynb at
+<https://bit.ly/3YEm7B6>.
 Credit to the original author Simon Ilyushchenko (<https://github.com/simonff>).
 The DataExplorer class source code is adapted from <https://bit.ly/48cE24D>.
 Credit to the original author Renee Johnston (<https://github.com/raj02006>)
@@ -38,18 +39,27 @@ from .geemap import Map
 
 try:
     import vertexai
-    import google.generativeai as genai
-    import google.ai.generativelanguage as glm
-    import google.api_core
+    from google import genai
+    from google.genai import types, errors
     from google.cloud import storage
     from google.api_core import exceptions as google_exceptions
     from vertexai.preview.language_models import TextEmbeddingModel
     from langchain.embeddings.base import Embeddings
-    from langchain.indexes import VectorstoreIndexCreator
-    from langchain.schema import Document
+
+    try:
+        from langchain.indexes import VectorstoreIndexCreator
+        from langchain.indexes.vectorstore import VectorStoreIndexWrapper
+    except ImportError:
+        from langchain_classic.indexes import VectorstoreIndexCreator
+        from langchain_classic.indexes.vectorstore import VectorStoreIndexWrapper
+
+    try:
+        from langchain.schema import Document
+    except ImportError:
+        from langchain_core.documents import Document
+
     from langchain_google_genai import ChatGoogleGenerativeAI
     from langchain_core.vectorstores.base import VectorStore
-    from langchain.indexes.vectorstore import VectorStoreIndexWrapper
     from langchain_core.language_models.base import BaseLanguageModel
 except ImportError:
     print("Please install the required packages.")
@@ -67,9 +77,62 @@ from tenacity import (
 from . import coreutils
 from . import geemap
 
+
+def _create_genai_client(api_key: str | None = None) -> Any:
+    """Creates a GenAI client, resolving the API key from Colab secrets or the
+    environment.
+
+    Args:
+        api_key: Optional Google API key. When omitted, the key is read from
+            ``GOOGLE_API_KEY`` via ``coreutils.get_env_var``.
+
+    Returns:
+        A configured ``google.genai.Client`` instance.
+    """
+    if not api_key:
+        api_key = coreutils.get_env_var("GOOGLE_API_KEY")
+    if api_key:
+        return genai.Client(api_key=api_key)
+    return genai.Client()
+
+
+def _response_finish_reason(response: Any) -> Any:
+    """Returns the finish reason of the first response candidate, if present."""
+    candidates = getattr(response, "candidates", None)
+    if not candidates:
+        return None
+    return getattr(candidates[0], "finish_reason", None)
+
+
+def _is_recitation_finish_reason(finish_reason: Any) -> bool:
+    """Returns True when a candidate finish reason indicates recitation."""
+    if finish_reason is None:
+        return False
+    recitation = getattr(getattr(types, "FinishReason", None), "RECITATION", None)
+    if recitation is not None and finish_reason == recitation:
+        return True
+    value = getattr(finish_reason, "value", finish_reason)
+    name = getattr(finish_reason, "name", None)
+    return (
+        value == "RECITATION" or name == "RECITATION" or finish_reason == "RECITATION"
+    )
+
+
+def _is_retryable_genai_error(exc: Exception) -> bool:
+    """Returns True for HTTP 429 client errors and 5xx server errors."""
+    if isinstance(exc, errors.ClientError) and getattr(exc, "code", None) == 429:
+        return True
+    if isinstance(exc, errors.ServerError):
+        code = getattr(exc, "code", None)
+        if code is None:
+            return True
+        return 500 <= int(code) <= 599
+    return False
+
+
 # Google Colab-specific imports (only if you're working in Google Colab)
 if "google.colab" in sys.modules:
-    from google.colab import output, data_table, syntax
+    from google.colab import output, syntax
 
 
 class Genie(ipywidgets.VBox):
@@ -113,13 +176,14 @@ class Genie(ipywidgets.VBox):
             google_api_key = coreutils.get_env_var("GOOGLE_API_KEY")
         if google_api_key is None:
             raise ValueError(
-                "Please provide a valid Google API key via the 'google_api_key' parameter."
+                "Please provide a valid Google API key via the "
+                "'google_api_key' parameter."
             )
 
         if initialize_ee:
             coreutils.ee_initialize(project=project)
 
-        genai.configure(api_key=google_api_key)
+        client = _create_genai_client(google_api_key)
         storage_client = storage.Client(project=project)
         bucket = storage_client.get_bucket("earthengine-stac")
 
@@ -136,22 +200,24 @@ class Genie(ipywidgets.VBox):
 
         analysis_model = None
 
-        image_model = genai.GenerativeModel(gemini_model)
-
         # UI widget definitions.
 
         # We define the widgets early because some functions will write to the debug
         # and/or chat panels.
 
         command_input = ipywidgets.Text(
-            value="show a whole continent Australia DEM visualization using a palette that captures the elevation range",
+            value=(
+                "show a whole continent Australia DEM visualization using a "
+                "palette that captures the elevation range"
+            ),
             # value='show NYC',
             # value='show an area with many center pivot irrigation circles',
             # value='show a fire scar',
             # value='show an open pit mine',
             # value='a sea port',
             # value='flood consequences',
-            # value='show an interesting modis composite with the relevant visualization and analyze it over Costa Rica',
+            # value='show an interesting modis composite with the relevant '
+            # 'visualization and analyze it over Costa Rica',
             description="❓",
             layout=ipywidgets.Layout(width="100%", height="50px"),
         )
@@ -160,7 +226,7 @@ class Genie(ipywidgets.VBox):
             value="Last command will be here",
         )
 
-        status_label = ipywidgets.Textarea(
+        ipywidgets.Textarea(
             value="LLM response will be here",
             layout=ipywidgets.Layout(width="50%", height="100px"),
         )
@@ -179,7 +245,8 @@ class Genie(ipywidgets.VBox):
             print("DEBUG COLUMN\n")
 
         logo = requests.get(
-            "https://drive.usercontent.google.com/download?id=1zE6G_nxXa3G5N0G_32jEhzdum2kMDfNY&export=view&authuser=0"
+            "https://drive.usercontent.google.com/download?"
+            "id=1zE6G_nxXa3G5N0G_32jEhzdum2kMDfNY&export=view&authuser=0"
         ).content
 
         image_widget = ipywidgets.Image(value=logo, format="png", width=400, height=600)
@@ -365,7 +432,8 @@ class Genie(ipywidgets.VBox):
 
         Avoid making assumptions about the specific geographic location, time period,
         or cause of the observed features. Focus solely on the literal contents of the
-        image itself. Clearly indicate which features look natural, which look human-made,
+        image itself. Clearly indicate which features look natural, which look
+        human-made,
         and which look like image artifacts, e.g, a completely straight blue line
         is unlikely to be a river.
 
@@ -380,13 +448,9 @@ class Genie(ipywidgets.VBox):
         """
             if additional_instructions:
                 query += additional_instructions
-            req = {
-                "parts": [
-                    {"text": query},
-                    {"inline_data": image},
-                ]
-            }
-            image_response = image_model.generate_content(req)
+            image_response = client.models.generate_content(
+                model=gemini_model, contents=[query, image]
+            )
             try:
                 with debug_output:
                     print(f"ANALYSIS RESULT: {image_response.text}\n")
@@ -412,7 +476,8 @@ class Genie(ipywidgets.VBox):
         the image analysis identifies specific matching landmarks (eg, the
         the outlines of Manhattan island for a request to show NYC), believe it.
 
-        Do not assume  too much (eg, that the presence of green doesn't by itself mean the
+        Do not assume  too much (eg, that the presence of green doesn't by itself
+        mean the
         image shows forest); attempt to find multiple (at least three) independent
         lines of evidence before declaring victory and cite all these lines of evidence
         in your response.
@@ -545,15 +610,14 @@ class Genie(ipywidgets.VBox):
             ):
                 if not tools:
                     tools = []
-                self._text_model = genai.GenerativeModel(
-                    model_name=model_name, tools=tools
-                )
-
-                initial_messages = glm.Content(
-                    role="model", parts=[glm.Part(text=system_prompt)]
-                )
-                self._chat_proxy = self._text_model.start_chat(
-                    history=initial_messages, enable_automatic_function_calling=True
+                self.model_name = model_name
+                self._chat_proxy = client.chats.create(
+                    model=model_name,
+                    config={
+                        "system_instruction": system_prompt,
+                        "tools": tools,
+                        "automatic_function_calling": {"disable": False},
+                    },
                 )
 
             def ask(self, question, temperature=0):
@@ -561,40 +625,38 @@ class Genie(ipywidgets.VBox):
 
                 while True:
                     condition = ""
+                    response = None
                     try:
                         sleep_duration = 10
-                        response = self._text_model.generate_content(
-                            question + condition
+                        response = client.models.generate_content(
+                            model=self.model_name,
+                            contents=question + condition,
                         )
-                        return response.text
-                    except genai.types.generation_types.StopCandidateException as e:
-                        if (
-                            glm.Candidate.FinishReason.RECITATION
-                            == e.args[0].finish_reason
+                        if _is_recitation_finish_reason(
+                            _response_finish_reason(response)
                         ):
                             condition = (
                                 "Previous attempt returned a RECITATION error. "
                                 "Rephrase the answer to avoid it."
                             )
-                        with chat_output:
-                            command_input.description = "🆁"
-                        time.sleep(1)
-                        with chat_output:
-                            command_input.description = "🤔"
-                        continue
-                    except (
-                        google.api_core.exceptions.TooManyRequests,
-                        google.api_core.exceptions.DeadlineExceeded,
-                    ):
-                        with debug_output:
-                            command_input.description = "💤"
-                        time.sleep(sleep_duration)
-                        continue
+                            with chat_output:
+                                command_input.description = "🆁"
+                            time.sleep(1)
+                            with chat_output:
+                                command_input.description = "🤔"
+                            continue
+                        return response.text
+                    except (errors.ClientError, errors.ServerError) as e:
+                        if _is_retryable_genai_error(e):
+                            with debug_output:
+                                command_input.description = "💤"
+                            time.sleep(sleep_duration)
+                            continue
+                        raise
                     except ValueError as e:
                         with debug_output:
                             print(f"Response {response} led to error: {e}")
                         breakpoint()
-                        i = 1
 
             def chat(self, question: str, temperature=0) -> str:
                 """Adds a question to the ongoing chat session."""
@@ -606,42 +668,41 @@ class Genie(ipywidgets.VBox):
                     response = ""
                     try:
                         response = self._chat_proxy.send_message(
-                            question + condition,
-                            generation_config={
+                            message=question + condition,
+                            config={
                                 "temperature": temperature,
-                                # Use a generous but limited output size to encourage in-depth
-                                # replies.
+                                # Use a generous but limited output size to
+                                # encourage in-depth replies.
                                 "max_output_tokens": 5000,
                             },
                         )
-                        if not response.parts:
-                            raise ValueError(
-                                "Cannot get analysis with reason"
-                                f" {response.candidates[0].finish_reason.name}, terminating"
-                            )
-                    except genai.types.generation_types.StopCandidateException as e:
-                        if (
-                            glm.Candidate.FinishReason.RECITATION
-                            == e.args[0].finish_reason
+                        if _is_recitation_finish_reason(
+                            _response_finish_reason(response)
                         ):
                             condition = (
                                 "Previous attempt returned a RECITATION error. "
                                 "Rephrase the answer to avoid it."
                             )
-                        with chat_output:
-                            command_input.description = "🆁"
-                        time.sleep(1)
-                        with chat_output:
-                            command_input.description = "🤔"
-                        continue
-                    except (
-                        google.api_core.exceptions.TooManyRequests,
-                        google.api_core.exceptions.DeadlineExceeded,
-                    ):
-                        with debug_output:
-                            command_input.description = "💤"
-                        time.sleep(10)
-                        continue
+                            with chat_output:
+                                command_input.description = "🆁"
+                            time.sleep(1)
+                            with chat_output:
+                                command_input.description = "🤔"
+                            continue
+                        if not response.parts:
+                            finish_reason = _response_finish_reason(response)
+                            reason_name = getattr(finish_reason, "name", finish_reason)
+                            raise ValueError(
+                                "Cannot get analysis with reason"
+                                f" {reason_name}, terminating"
+                            )
+                    except (errors.ClientError, errors.ServerError) as e:
+                        if _is_retryable_genai_error(e):
+                            with debug_output:
+                                command_input.description = "💤"
+                            time.sleep(sleep_duration)
+                            continue
+                        raise
                     try:
                         return response.text
                     except ValueError as e:
@@ -934,7 +995,8 @@ class Collection:
         """Checks if the collection is deprecated or has a successor.
 
         Returns:
-            bool: True if the collection is deprecated or has a successor, False otherwise.
+            bool: True if the collection is deprecated or has a successor, False
+            otherwise.
         """
         if self.get("deprecated", False):
             logging.info("Skipping deprecated collection: %s", self.public_id())
@@ -1050,7 +1112,6 @@ class Collection:
         """
         if not code:
             return ""
-        js_code = self.stac_json.get("code").get("js_code")
         self.stac_json["code"] = {"js_code": "", "py_code": code}
 
     def image_preview_url(self) -> str:
@@ -1641,10 +1702,10 @@ def explain_relevance_from_stac_json(
   Here is the stac json metadata for the dataset:
   {stac_json_str}
   """
-    model = genai.GenerativeModel(model_name)
-    response = model.generate_content(prompt, stream=stream)
+    client = _create_genai_client()
     if stream:
-        return response
+        return client.models.generate_content_stream(model=model_name, contents=prompt)
+    response = client.models.generate_content(model=model_name, contents=prompt)
     return response.text
 
 
@@ -1679,10 +1740,10 @@ def is_valid_question(question: str, model_name: str = "gemini-3-pro-preview") -
   Here is the original query:
   {question}
   """
-    model = genai.GenerativeModel(model_name)
-    response = model.generate_content(prompt)
+    client = _create_genai_client()
+    response = client.models.generate_content(model=model_name, contents=prompt)
     # Err on the side of returning True.
-    return response.text.lower().strip() != "false"
+    return (response.text or "").lower().strip() != "false"
 
 
 class CodeThoughts(typing_extensions.TypedDict):
@@ -1733,12 +1794,11 @@ def fix_ee_python_code(
       {error_msg}
     """
 
+    client = _create_genai_client()
     generation_config = {
         "response_mime_type": "application/json",
         "response_schema": CodeThoughts,
     }
-
-    model = genai.GenerativeModel(model_name, generation_config=generation_config)
 
     max_attempts = 5
     total_attempts = 0
@@ -1752,7 +1812,11 @@ def fix_ee_python_code(
 
             gemini_json_fail = True
             while gemini_json_fail:
-                response = model.generate_content(create_error_prompt(code, str(e)))
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=create_error_prompt(code, str(e)),
+                    config=generation_config,
+                )
                 try:
                     code_thoughts = json.loads(response.text)
                     gemini_json_fail = False
@@ -1817,7 +1881,9 @@ class DatasetSearchInterface:
     def display(self):
         """Display the UI in the cell."""
         # Create title and description with Material Design styling
-        # title = ipywidgets.HTML(value='<h2 class="main-title">Earth Engine Dataset Explorer</h2>')
+        # title = ipywidgets.HTML(
+        #     value='<h2 class="main-title">Earth Engine Dataset Explorer</h2>'
+        # )
 
         # Wrap outputs in a widget box for border styling
         details_widget = ipywidgets.Box(
@@ -1875,9 +1941,12 @@ class DatasetSearchInterface:
         )
 
         # @title CSS
-        # Custom CSS for Material Design styling with enhanced table styling, chat panel, and debug panel
+        # Custom CSS for Material Design styling with enhanced table styling,
+        # chat panel, and debug panel
         CSS = syntax.css("""
-        @import url('https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500&display=swap');
+        @import url(
+            'https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500&display=swap'
+        );
 
         body {
             font-family: 'Roboto', sans-serif;
@@ -2064,7 +2133,9 @@ class DatasetSearchInterface:
             row.classList.add('selected');
             const selectedDataset = row.dataset.dataset;
             console.log('Selected dataset:', selectedDataset);
-            google.colab.kernel.invokeFunction('{{callback_id}}', [selectedDataset], {});
+            google.colab.kernel.invokeFunction(
+                '{{callback_id}}', [selectedDataset], {}
+            );
 
         }
 
@@ -2099,7 +2170,9 @@ class DatasetExplorer:
         google_api_key: str = "GOOGLE_API_KEY",
         vertex_ai_zone: str = "us-central1",
         model: str = "gemini-3-pro-preview",
-        embeddings_cloud_path: str = "gs://earthengine-catalog/embeddings/catalog_embeddings.jsonl",
+        embeddings_cloud_path: str = (
+            "gs://earthengine-catalog/embeddings/catalog_embeddings.jsonl"
+        ),
     ) -> None:
         """Initializes the DatasetExplorer.
 
@@ -2107,9 +2180,11 @@ class DatasetExplorer:
             project_id: Google Cloud project ID. Defaults to "GOOGLE_PROJECT_ID".
             google_api_key: Google API key. Defaults to "GOOGLE_API_KEY".
             vertex_ai_zone: Vertex AI zone. Defaults to "us-central1".
-            model: Model name for ChatGoogleGenerativeAI. Defaults to "gemini-3-pro-preview".
+            model: Model name for ChatGoogleGenerativeAI. Defaults to
+                "gemini-3-pro-preview".
             embeddings_cloud_path: Cloud path to the embeddings file.
-                Defaults to "gs://earthengine-catalog/embeddings/catalog_embeddings.jsonl".
+                Defaults to
+                "gs://earthengine-catalog/embeddings/catalog_embeddings.jsonl".
         """
 
         # @title Setup
@@ -2119,7 +2194,8 @@ class DatasetExplorer:
         if project_name is None:
             raise ValueError("Please provide a Google Cloud project ID.")
 
-        genai.configure(api_key=coreutils.get_env_var(google_api_key))
+        api_key = coreutils.get_env_var(google_api_key)
+        _create_genai_client(api_key)
 
         ee.Authenticate()
         ee.Initialize(project=project_name)
@@ -2154,9 +2230,7 @@ class DatasetExplorer:
         local_path = load_embeddings(EMBEDDINGS_CLOUD_PATH, EMBEDDINGS_LOCAL_PATH)
         embeddings_df = pd.read_json(local_path, lines=True)
 
-        llm = ChatGoogleGenerativeAI(
-            model=model, google_api_key=coreutils.get_env_var(google_api_key)
-        )
+        llm = ChatGoogleGenerativeAI(model=model, google_api_key=api_key)
 
         local_path = load_embeddings(EMBEDDINGS_CLOUD_PATH, EMBEDDINGS_LOCAL_PATH)
         embeddings_df = pd.read_json(local_path, lines=True)

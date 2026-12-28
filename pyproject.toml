@@ -55,7 +55,7 @@ all = [
 ai = [
     "google-api-core",
     "google-cloud-storage",
-    "google-generativeai",
+    "google-genai",
     "google_cloud_aiplatform",
     "langchain-community",
     "langchain_google_genai",
