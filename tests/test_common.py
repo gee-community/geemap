@@ -2513,6 +2513,66 @@ class CommonTest(unittest.TestCase):
 
     # TODO: test_pmtiles_metadata
 
+    def _write_pmtiles(self, path: pathlib.Path) -> None:
+        """Writes a one tile archive with two layers."""
+        from pmtiles.tile import Compression, TileType
+        from pmtiles.writer import write
+
+        with write(path) as writer:
+            writer.write_tile(0, b"tile")
+            writer.finalize(
+                {
+                    "tile_type": TileType.MVT,
+                    "tile_compression": Compression.NONE,
+                    "min_lon_e7": -1225000000,
+                    "min_lat_e7": 375000000,
+                    "max_lon_e7": -1220000000,
+                    "max_lat_e7": 380000000,
+                    "center_zoom": 0,
+                    "center_lon_e7": -1222500000,
+                    "center_lat_e7": 377500000,
+                },
+                {"vector_layers": [{"id": "buildings"}, {"id": "roads"}]},
+            )
+
+    def _check_pmtiles_metadata(self, metadata) -> None:
+        self.assertEqual(metadata["layer_names"], ["buildings", "roads"])
+        self.assertEqual(metadata["center"], [37.75, -122.25])
+        self.assertEqual(metadata["bounds"], [-122.5, 37.5, -122.0, 38.0])
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pmtiles") is not None, "Requires pmtiles."
+    )
+    def test_pmtiles_metadata_local(self):
+        with tempfile.TemporaryDirectory() as root_dir:
+            path = pathlib.Path(root_dir) / "tiles.pmtiles"
+            self._write_pmtiles(path)
+
+            self._check_pmtiles_metadata(common.pmtiles_metadata(str(path)))
+
+            with self.assertRaisesRegex(ValueError, "does not exist"):
+                common.pmtiles_metadata(str(path.with_name("missing.pmtiles")))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pmtiles") is not None, "Requires pmtiles."
+    )
+    def test_pmtiles_metadata_remote(self):
+        with tempfile.TemporaryDirectory() as root_dir:
+            path = pathlib.Path(root_dir) / "tiles.pmtiles"
+            self._write_pmtiles(path)
+            content = path.read_bytes()
+
+        def get_range(url, headers):
+            start, end = headers["Range"].removeprefix("bytes=").split("-")
+            return mock.Mock(content=content[int(start) : int(end) + 1])
+
+        url = "https://example.com/tiles.pmtiles?token=1"
+        with mock.patch.object(common.requests, "get", side_effect=get_range):
+            self._check_pmtiles_metadata(common.pmtiles_metadata(url))
+            style = common.pmtiles_style(url, layers="roads")
+
+        self.assertEqual(style["layers"][0]["source-layer"], "roads")
+
     @mock.patch.object(common, "pmtiles_metadata")
     def test_pmtiles_style(self, mock_pmtiles_metadata):
         mock_pmtiles_metadata.return_value = {

@@ -15549,6 +15549,47 @@ def remove_port_from_string(data: str) -> str:
     return url_with_port_pattern.sub(remove_port, data)
 
 
+def pmtiles_header(input_file: str) -> dict[str, Any]:
+    """Fetch the header from a local or remote .pmtiles file.
+
+    Args:
+        input_file: Path to the .pmtiles file, or its URL if the file is hosted remotely.
+            Only the 127 bytes of the header are requested from a URL.
+
+    Returns:
+        The header fields, plus "center" as [lat, lon] and "bounds" as
+        [min_lon, min_lat, max_lon, max_lat], in degrees.
+
+    Raises:
+        ImportError: If the pmtiles library is not installed.
+        ValueError: If the input file is not a .pmtiles file or if it does not exist.
+    """
+    from pmtiles.reader import Reader, MmapSource, MemorySource
+
+    # Ignore uri parameters when checking file suffix.
+    if not urllib.parse.urlparse(input_file).path.endswith(".pmtiles"):
+        raise ValueError("Input file must be a .pmtiles file.")
+
+    if input_file.startswith(("http://", "https://")):
+        response = requests.get(input_file, headers={"Range": "bytes=0-126"})
+        response.raise_for_status()
+        header = dict(Reader(MemorySource(response.content)).header())
+    else:
+        if not os.path.exists(input_file):
+            raise ValueError(f"Input file {input_file} does not exist.")
+        with open(input_file, "rb") as f:
+            header = dict(Reader(MmapSource(f)).header())
+
+    header["center"] = [header["center_lat_e7"] / 1e7, header["center_lon_e7"] / 1e7]
+    header["bounds"] = [
+        header["min_lon_e7"] / 1e7,
+        header["min_lat_e7"] / 1e7,
+        header["max_lon_e7"] / 1e7,
+        header["max_lat_e7"] / 1e7,
+    ]
+    return header
+
+
 def pmtiles_metadata(input_file: str) -> dict[str, str | int | list[str]]:
     """Fetch the metadata from a local or remote .pmtiles file.
 
@@ -15581,7 +15622,7 @@ def pmtiles_metadata(input_file: str) -> dict[str, str | int | list[str]]:
     if not urllib.parse.urlparse(input_file).path.endswith(".pmtiles"):
         raise ValueError("Input file must be a .pmtiles file.")
 
-    header = pmtiles_header(input_file)  # pyrefly: ignore[unknown-name]
+    header = pmtiles_header(input_file)
     metadata_offset = header["metadata_offset"]
     metadata_length = header["metadata_length"]
 
