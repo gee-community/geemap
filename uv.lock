@@ -2092,7 +2092,7 @@ requires-dist = [
     { name = "panel", marker = "extra == 'all'" },
     { name = "panel", marker = "extra == 'lidar'" },
     { name = "pip", marker = "extra == 'docs'" },
-    { name = "plotly" },
+    { name = "plotly", specifier = "<7" },
     { name = "pmtiles", marker = "extra == 'all'" },
     { name = "pmtiles", marker = "extra == 'maplibre'" },
     { name = "pre-commit", marker = "extra == 'docs'" },
