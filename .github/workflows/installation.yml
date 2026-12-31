@@ -31,3 +31,6 @@ jobs:
 
             - name: Test import
               run: uv run python -c "import geemap; print('geemap import successful')"
+
+            - name: Test maps with the latest compatible Plotly
+              run: uv run --upgrade-package plotly python -m unittest tests.test_plotlymap

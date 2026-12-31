@@ -35,7 +35,7 @@ dependencies = [
     "matplotlib",
     "numpy",
     "pandas",
-    "plotly",
+    "plotly<7",  # plotlymap uses the Mapbox traces removed in Plotly 7.
     "pyperclip",
     "pyshp>=2.3.1",
     "python-box",
